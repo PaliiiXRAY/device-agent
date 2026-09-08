@@ -1,0 +1,260 @@
+"""FastAPI server: brain API + dashboard + memory endpoints (Phases 1-5)."""
+
+import asyncio
+import json
+import os
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
+
+import agent_brain
+import config
+import memory
+import mobile_controller
+import tools_schema
+
+app = FastAPI(title=f"{config.ASSISTANT_NAME.capitalize()} Control Center")
+
+
+class Command(BaseModel):
+    text: str
+
+
+class PinBody(BaseModel):
+    pin: str | None = None
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard():
+    with open(os.path.join(os.path.dirname(__file__), "dashboard.html"),
+              encoding="utf-8") as f:
+        return f.read()
+
+
+@app.post("/connect")
+def connect_phone():
+    try:
+        return {"ok": True, "device": mobile_controller.ensure_connected()}
+    except mobile_controller.ADBError as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.get("/phone/state")
+def phone_state():
+    return mobile_controller.get_state()
+
+
+@app.post("/phone/unlock")
+def unlock_phone(body: PinBody):
+    try:
+        return {"ok": True,
+                "result": mobile_controller.wake_and_unlock(body.pin or config.PHONE_PIN)}
+    except mobile_controller.ADBError as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.get("/tools")
+def list_tools():
+    return tools_schema.to_openai_schema()
+
+
+@app.get("/memory/tasks")
+def tasks():
+    return memory.list_tasks("open")
+
+
+@app.get("/memory/reminders")
+def reminders():
+    return memory.list_reminders()
+
+
+@app.get("/memory/activity")
+def activity():
+    return memory.recent_activity(30)
+
+
+@app.get("/memory/briefing")
+def briefing():
+    return {"briefing": memory.daily_briefing()}
+
+
+@app.post("/memory/note")
+def add_note(title: str, content: str, tags: str = ""):
+    return {"id": memory.add_note(title, content, tags)}
+
+
+# ---------- permission system ----------
+@app.get("/permissions/pending")
+def pending():
+    return memory.pending_approvals()
+
+
+@app.post("/permissions/{approval_id}/{decision}")
+def decide(approval_id: int, decision: str):
+    if decision not in ("approved", "denied"):
+        return {"ok": False, "error": "decision must be approved|denied"}
+    return {"ok": memory.resolve_approval(approval_id, decision)}
+
+
+# ---------- modes ----------
+@app.get("/mode")
+def get_mode():
+    import modes
+    return {"mode": modes.current_mode(), "available": list(modes.MODES)}
+
+
+@app.post("/mode/{mode}")
+def set_mode(mode: str):
+    import modes
+    return {"ok": modes.set_mode(mode)}
+
+
+# ---------- event rules ----------
+@app.get("/events/state")
+def events_state():
+    import event_bus
+    return event_bus.get_state()
+
+
+@app.get("/events/rules")
+def events_rules():
+    return memory.list_rules(enabled_only=False)
+
+
+@app.post("/events/rules")
+def add_rule(name: str, when_expr: str, then_cmd: str, cooldown_s: int = 300):
+    import event_bus
+    rid, msg = event_bus.add_rule_checked(name, when_expr, then_cmd, cooldown_s)
+    return {"id": rid, "message": msg}
+
+
+@app.post("/events/rules/{rule_id}/toggle")
+def toggle_rule(rule_id: int, enabled: bool = True):
+    memory.set_rule_enabled(rule_id, enabled)
+    return {"ok": True}
+
+
+# ---------- DSA learning OS ----------
+@app.get("/dsa/roadmap")
+def dsa_roadmap():
+    import dsa
+    return dsa.roadmap()
+
+
+@app.get("/dsa/profile")
+def dsa_profile():
+    import dsa
+    return dsa.skill_profile()
+
+
+@app.get("/dsa/reviews")
+def dsa_reviews():
+    import dsa
+    return dsa.due_reviews(limit=50)
+
+
+@app.get("/dsa/mistakes")
+def dsa_mistakes():
+    import dsa
+    return dsa.list_mistakes(limit=30)
+
+
+@app.get("/dsa/recommendation")
+def dsa_recommendation():
+    import dsa
+    return {"recommendation": dsa.recommend_next()}
+
+
+class DsaAttempt(BaseModel):
+    title: str
+    concept: str
+    passed: bool
+    score: int
+    difficulty: str = "medium"
+    time_min: float | None = None
+    hints_used: int = 0
+    mistake: str = ""
+    detail: str = ""
+
+
+@app.post("/dsa/attempt")
+def dsa_attempt(a: DsaAttempt):
+    import dsa
+    return {"message": dsa.log_attempt(
+        a.title, a.concept, a.passed, a.score, a.difficulty, a.time_min,
+        a.hints_used, mistake=a.mistake, detail=a.detail)}
+
+
+# ---------- DSA session (unified learning loop) ----------
+@app.get("/dsa/session")
+def dsa_session_state():
+    import dsa_session
+    sess = dsa_session.current_session()
+    if not sess:
+        return {"stage": "idle", "mode": None, "problem": None}
+    state = dsa_session._session_state(sess)
+    p = dsa_session._problem(sess["problem_id"]) if sess["problem_id"] else None
+    return {"session": sess["id"], "stage": sess["stage"], "mode": sess["mode"],
+            "hints_revealed": sess["hints_revealed"],
+            "problem": {k: p[k] for k in ("id", "title", "concept", "difficulty",
+                                          "statement")} if p else None,
+            "skeleton": p["skeleton"] if p else None,
+            "state": state}
+
+
+class DsaSessionAction(BaseModel):
+    action: str
+    payload: dict = {}
+    mode: str = "assisted"
+    concept: str = ""
+
+
+@app.post("/dsa/session")
+def dsa_session_action(a: DsaSessionAction):
+    import dsa_session
+    if a.action == "start":
+        return dsa_session.start(a.mode, a.concept)
+    sess = dsa_session.current_session()
+    if not sess:
+        return {"stage": "idle", "message": "No active session — start one."}
+    return dsa_session.advance(sess["id"], a.action, a.payload)
+
+
+class DsaRun(BaseModel):
+    code: str
+    tests: list[dict]
+    timeout_ms: int = 5000
+
+
+@app.post("/dsa/run")
+def dsa_run(r: DsaRun):
+    import sandbox
+    return sandbox.run_tests(r.code, r.tests, timeout_ms=r.timeout_ms, trace=True)
+
+
+# ---------- tools / skills ----------
+@app.get("/skills")
+def list_skills():
+    import tools_schema
+    return [{"name": t["name"], "description": t["description"],
+             "risk": __import__("permissions").risk_of(t["name"])}
+            for t in tools_schema.TOOLS]
+
+
+@app.post("/agent")
+def run_agent_cmd(body: Command):
+    return agent_brain.run_agent(body.text, channel="api")
+
+
+@app.websocket("/agent/ws")
+async def agent_ws(ws: WebSocket):
+    await ws.accept()
+    try:
+        while True:
+            text = await ws.receive_text()
+            await ws.send_text(json.dumps({"status": "started", "command": text}))
+            result = await asyncio.to_thread(agent_brain.run_agent, text, "dashboard")
+            await ws.send_text(json.dumps(result))
+    except WebSocketDisconnect:
+        pass

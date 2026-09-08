@@ -1,0 +1,467 @@
+"""Persistent memory for the assistant (SQLite): conversations, tasks,
+reminders, notes, habits and a full activity log of everything it did."""
+
+import json
+import sqlite3
+import threading
+from datetime import datetime, timedelta
+
+import config
+
+_conn = None
+_lock = threading.Lock()
+
+
+def _db() -> sqlite3.Connection:
+    global _conn
+    if _conn is None:
+        _conn = sqlite3.connect(config.DB_PATH, check_same_thread=False)
+        _conn.row_factory = sqlite3.Row
+        _conn.executescript("""
+        CREATE TABLE IF NOT EXISTS messages(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT, channel TEXT, role TEXT, content TEXT);
+        CREATE TABLE IF NOT EXISTS tasks(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT, title TEXT, status TEXT DEFAULT 'open',
+            due TEXT, notes TEXT);
+        CREATE TABLE IF NOT EXISTS reminders(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT, text TEXT, fire_at TEXT,
+            repeat TEXT DEFAULT 'once',      -- once|daily|weekly|hourly
+            done INTEGER DEFAULT 0, last_fired TEXT);
+        CREATE TABLE IF NOT EXISTS notes(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT, title TEXT, content TEXT, tags TEXT);
+        CREATE TABLE IF NOT EXISTS activity(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT, kind TEXT, detail TEXT);
+        CREATE TABLE IF NOT EXISTS habits(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE, streak INTEGER DEFAULT 0,
+            last_done TEXT, target TEXT);
+        CREATE TABLE IF NOT EXISTS approvals(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT, tool TEXT, args TEXT, risk TEXT,
+            channel TEXT, status TEXT DEFAULT 'pending',  -- pending|approved|denied|timeout
+            resolved_ts TEXT);
+        CREATE TABLE IF NOT EXISTS rules(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT, name TEXT, when_expr TEXT, then_cmd TEXT,
+            enabled INTEGER DEFAULT 1, last_fired TEXT, cooldown_s INTEGER DEFAULT 300);
+        CREATE TABLE IF NOT EXISTS facts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT, content TEXT, tags TEXT,
+            embedding TEXT,                     -- JSON list of floats, nullable
+            source TEXT DEFAULT 'user');
+        CREATE TABLE IF NOT EXISTS preferences(
+            key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS sessions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started TEXT, ended TEXT, goal TEXT, summary TEXT);
+        CREATE TABLE IF NOT EXISTS session_events(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER, ts TEXT, text TEXT);
+        CREATE TABLE IF NOT EXISTS goals(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT, title TEXT, deadline TEXT,
+            progress INTEGER DEFAULT 0,
+            subgoals TEXT DEFAULT '[]',      -- JSON [{title, done}]
+            status TEXT DEFAULT 'active',    -- active|done|paused
+            notes TEXT);
+        """)
+        _conn.commit()
+    return _conn
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+# ---------- messages / conversation memory ----------
+def log_message(channel: str, role: str, content: str):
+    with _lock:
+        _db().execute("INSERT INTO messages(ts,channel,role,content) VALUES(?,?,?,?)",
+                      (_now(), channel, role, content[:8000]))
+        _db().commit()
+
+
+def recent_messages(channel: str = "all", limit: int = 20) -> list[dict]:
+    q = "SELECT ts,channel,role,content FROM messages"
+    args = []
+    if channel != "all":
+        q += " WHERE channel=?"
+        args.append(channel)
+    q += " ORDER BY id DESC LIMIT ?"
+    args.append(limit)
+    rows = _db().execute(q, args).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+# ---------- tasks ----------
+def add_task(title: str, due: str = None, notes: str = None) -> int:
+    with _lock:
+        c = _db().execute("INSERT INTO tasks(ts,title,due,notes) VALUES(?,?,?,?)",
+                          (_now(), title, due, notes))
+        _db().commit()
+        return c.lastrowid
+
+
+def list_tasks(status: str = "open") -> list[dict]:
+    q = "SELECT * FROM tasks" + (" WHERE status=?" if status != "all" else "") + " ORDER BY id DESC"
+    rows = _db().execute(q, (status,) if status != "all" else ()).fetchall()
+    return [dict(r) for r in rows]
+
+
+def complete_task(task_id: int):
+    with _lock:
+        _db().execute("UPDATE tasks SET status='done' WHERE id=?", (task_id,))
+        _db().commit()
+
+
+# ---------- reminders ----------
+def add_reminder(text: str, fire_at: str, repeat: str = "once") -> int:
+    with _lock:
+        c = _db().execute(
+            "INSERT INTO reminders(ts,text,fire_at,repeat) VALUES(?,?,?,?)",
+            (_now(), text, fire_at, repeat))
+        _db().commit()
+        return c.lastrowid
+
+
+def due_reminders() -> list[dict]:
+    now = _now()
+    rows = _db().execute(
+        "SELECT * FROM reminders WHERE done=0 AND fire_at<=?", (now,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_fired(reminder_id: int):
+    with _lock:
+        row = _db().execute("SELECT repeat, fire_at FROM reminders WHERE id=?",
+                            (reminder_id,)).fetchone()
+        if row and row["repeat"] != "once":
+            step = {"daily": 1, "weekly": 7, "hourly": 0}[row["repeat"]]
+            base = datetime.fromisoformat(row["fire_at"])
+            nxt = base + (timedelta(hours=1) if step == 0 else timedelta(days=step))
+            _db().execute("UPDATE reminders SET fire_at=?, last_fired=? WHERE id=?",
+                          (nxt.isoformat(timespec="seconds"), _now(), reminder_id))
+        else:
+            _db().execute("UPDATE reminders SET done=1, last_fired=? WHERE id=?",
+                          (_now(), reminder_id))
+        _db().commit()
+
+
+def list_reminders(include_done=False) -> list[dict]:
+    q = "SELECT * FROM reminders" + ("" if include_done else " WHERE done=0") + " ORDER BY fire_at"
+    return [dict(r) for r in _db().execute(q).fetchall()]
+
+
+# ---------- notes ----------
+def add_note(title: str, content: str, tags: str = "") -> int:
+    with _lock:
+        c = _db().execute("INSERT INTO notes(ts,title,content,tags) VALUES(?,?,?,?)",
+                          (_now(), title, content[:20000], tags))
+        _db().commit()
+        return c.lastrowid
+
+
+def search_notes(query: str = "", limit: int = 10) -> list[dict]:
+    if query:
+        rows = _db().execute(
+            "SELECT * FROM notes WHERE title LIKE ? OR content LIKE ? OR tags LIKE ? "
+            "ORDER BY id DESC LIMIT ?", (f"%{query}%",) * 3 + (limit,)).fetchall()
+    else:
+        rows = _db().execute("SELECT * FROM notes ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------- activity log ----------
+def log_activity(kind: str, detail: str):
+    with _lock:
+        _db().execute("INSERT INTO activity(ts,kind,detail) VALUES(?,?,?)",
+                      (_now(), kind, detail[:4000]))
+        _db().commit()
+
+
+def recent_activity(limit: int = 50) -> list[dict]:
+    rows = _db().execute("SELECT * FROM activity ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def prune_activity(cutoff_iso: str) -> int:
+    with _lock:
+        c = _db().execute("DELETE FROM activity WHERE ts < ?", (cutoff_iso,))
+        _db().commit()
+        return c.rowcount
+
+
+# ---------- habits ----------
+def habit_done(name: str) -> str:
+    today = datetime.now().strftime("%Y-%m-%d")
+    with _lock:
+        row = _db().execute("SELECT * FROM habits WHERE name=?", (name,)).fetchone()
+        if row is None:
+            _db().execute("INSERT INTO habits(name,streak,last_done) VALUES(?,?,?)",
+                          (name, 1, today))
+            _db().commit()
+            return f"New habit '{name}' — day 1."
+        if row["last_done"] == today:
+            return f"'{name}' already done today (streak {row['streak']})."
+        yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        streak = row["streak"] + 1 if row["last_done"] == yesterday else 1
+        _db().execute("UPDATE habits SET streak=?, last_done=? WHERE name=?",
+                      (streak, today, name))
+        _db().commit()
+        return f"'{name}' done — streak {streak} days."
+
+
+def list_habits() -> list[dict]:
+    return [dict(r) for r in _db().execute("SELECT * FROM habits").fetchall()]
+
+
+# ---------- approvals (permission system) ----------
+def add_approval(tool: str, args: dict, risk: str, channel: str) -> int:
+    with _lock:
+        c = _db().execute(
+            "INSERT INTO approvals(ts,tool,args,risk,channel) VALUES(?,?,?,?,?)",
+            (_now(), tool, json.dumps(args), risk, channel))
+        _db().commit()
+        return c.lastrowid
+
+
+def pending_approvals() -> list[dict]:
+    rows = _db().execute(
+        "SELECT * FROM approvals WHERE status='pending' ORDER BY id").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["args"] = json.loads(d["args"])
+        out.append(d)
+    return out
+
+
+def resolve_approval(approval_id: int, status: str) -> bool:
+    if status not in ("approved", "denied", "timeout"):
+        return False
+    with _lock:
+        cur = _db().execute(
+            "UPDATE approvals SET status=?, resolved_ts=? WHERE id=? AND status='pending'",
+            (status, _now(), approval_id))
+        _db().commit()
+        return cur.rowcount > 0
+
+
+def get_approval(approval_id: int) -> dict | None:
+    row = _db().execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    d["args"] = json.loads(d["args"])
+    return d
+
+
+# ---------- event rules ----------
+def add_rule(name: str, when_expr: str, then_cmd: str, cooldown_s: int = 300) -> int:
+    with _lock:
+        c = _db().execute(
+            "INSERT INTO rules(ts,name,when_expr,then_cmd,cooldown_s) VALUES(?,?,?,?,?)",
+            (_now(), name, when_expr, then_cmd, cooldown_s))
+        _db().commit()
+        return c.lastrowid
+
+
+def list_rules(enabled_only: bool = True) -> list[dict]:
+    q = "SELECT * FROM rules" + (" WHERE enabled=1" if enabled_only else "") + " ORDER BY id"
+    return [dict(r) for r in _db().execute(q).fetchall()]
+
+
+def set_rule_enabled(rule_id: int, enabled: bool):
+    with _lock:
+        _db().execute("UPDATE rules SET enabled=? WHERE id=?",
+                      (1 if enabled else 0, rule_id))
+        _db().commit()
+
+
+def mark_rule_fired(rule_id: int, cooldown_s: int):
+    with _lock:
+        _db().execute("UPDATE rules SET last_fired=? WHERE id=?", (_now(), rule_id))
+        _db().commit()
+
+
+def rule_on_cooldown(rule: dict) -> bool:
+    if not rule.get("last_fired"):
+        return False
+    last = datetime.fromisoformat(rule["last_fired"])
+    return (datetime.now() - last).total_seconds() < rule.get("cooldown_s", 300)
+
+
+# ---------- semantic facts (vector memory) ----------
+def add_fact(content: str, tags: str = "", embedding: list | None = None,
+             source: str = "user") -> int:
+    with _lock:
+        c = _db().execute(
+            "INSERT INTO facts(ts,content,tags,embedding,source) VALUES(?,?,?,?,?)",
+            (_now(), content[:4000], tags,
+             json.dumps(embedding) if embedding else None, source))
+        _db().commit()
+        return c.lastrowid
+
+
+def all_facts() -> list[dict]:
+    rows = _db().execute("SELECT * FROM facts ORDER BY id DESC").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["embedding"] = json.loads(d["embedding"]) if d["embedding"] else None
+        out.append(d)
+    return out
+
+
+def set_fact_embedding(fact_id: int, embedding: list):
+    with _lock:
+        _db().execute("UPDATE facts SET embedding=? WHERE id=?",
+                      (json.dumps(embedding), fact_id))
+        _db().commit()
+
+
+# ---------- preferences / modes ----------
+def set_pref(key: str, value: str):
+    with _lock:
+        _db().execute(
+            "INSERT INTO preferences(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        _db().commit()
+
+
+def get_pref(key: str, default: str = None) -> str | None:
+    row = _db().execute("SELECT value FROM preferences WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+# ---------- working sessions ----------
+def start_session(goal: str = "") -> int:
+    # close any dangling session first
+    with _lock:
+        _db().execute("UPDATE sessions SET ended=? WHERE ended IS NULL", (_now(),))
+        c = _db().execute("INSERT INTO sessions(started,goal) VALUES(?,?)",
+                          (_now(), goal))
+        _db().commit()
+        return c.lastrowid
+
+
+def log_session_event(session_id: int, text: str):
+    with _lock:
+        _db().execute("INSERT INTO session_events(session_id,ts,text) VALUES(?,?,?)",
+                      (session_id, _now(), text[:2000]))
+        _db().commit()
+
+
+def end_session(summary: str = "") -> int:
+    with _lock:
+        row = _db().execute(
+            "SELECT id FROM sessions WHERE ended IS NULL ORDER BY id DESC").fetchone()
+        if row is None:
+            return -1
+        _db().execute("UPDATE sessions SET ended=?, summary=? WHERE id=?",
+                      (_now(), summary[:4000], row["id"]))
+        _db().commit()
+        return row["id"]
+
+
+def current_session() -> dict | None:
+    row = _db().execute(
+        "SELECT * FROM sessions WHERE ended IS NULL ORDER BY id DESC").fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    d["events"] = [dict(r) for r in _db().execute(
+        "SELECT ts,text FROM session_events WHERE session_id=? ORDER BY id",
+        (d["id"],)).fetchall()]
+    return d
+
+
+def last_finished_session() -> dict | None:
+    row = _db().execute(
+        "SELECT * FROM sessions WHERE ended IS NOT NULL ORDER BY id DESC").fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    d["events"] = [dict(r) for r in _db().execute(
+        "SELECT ts,text FROM session_events WHERE session_id=? ORDER BY id",
+        (d["id"],)).fetchall()]
+    return d
+
+
+# ---------- long-running goals ----------
+def add_goal(title: str, deadline: str = "", subgoals: list[str] | None = None) -> int:
+    with _lock:
+        c = _db().execute(
+            "INSERT INTO goals(ts,title,deadline,subgoals) VALUES(?,?,?,?)",
+            (_now(), title, deadline,
+             json.dumps([{"title": s, "done": False} for s in (subgoals or [])])))
+        _db().commit()
+        return c.lastrowid
+
+
+def list_goals(status: str = "active") -> list[dict]:
+    q = "SELECT * FROM goals" + (" WHERE status=?" if status != "all" else "") + " ORDER BY id DESC"
+    rows = _db().execute(q, (status,) if status != "all" else ()).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["subgoals"] = json.loads(d["subgoals"])
+        out.append(d)
+    return out
+
+
+def update_goal(goal_id: int, progress: int = None, status: str = None,
+                subgoal_done: str = None, notes: str = None) -> str:
+    with _lock:
+        row = _db().execute("SELECT * FROM goals WHERE id=?", (goal_id,)).fetchone()
+        if row is None:
+            return f"Goal #{goal_id} not found."
+        subs = json.loads(row["subgoals"])
+        if subgoal_done:
+            hit = False
+            for s in subs:
+                if not s["done"] and subgoal_done.lower() in s["title"].lower():
+                    s["done"] = True
+                    hit = True
+                    break
+            if not hit:
+                subs.append({"title": subgoal_done, "done": True})
+            done_n = sum(1 for s in subs if s["done"])
+            progress = round(100 * done_n / len(subs)) if subs else progress
+        _db().execute(
+            "UPDATE goals SET progress=COALESCE(?,progress), status=COALESCE(?,status), "
+            "subgoals=?, notes=COALESCE(?,notes) WHERE id=?",
+            (progress, status, json.dumps(subs), notes, goal_id))
+        _db().commit()
+        return f"Goal #{goal_id} updated (progress {progress or row['progress']}%)."
+
+
+# ---------- daily briefing ----------
+def daily_briefing() -> str:
+    open_tasks = list_tasks("open")
+    due = list_reminders()
+    habits = list_habits()
+    lines = [f"Briefing for {datetime.now().strftime('%A %d %B, %H:%M')}:"]
+    lines.append(f"- {len(open_tasks)} open task(s):"
+                 + (", ".join(t["title"] for t in open_tasks[:5]) if open_tasks else " none"))
+    lines.append(f"- {len(due)} active reminder(s)"
+                 + (": " + "; ".join(r["text"] for r in due[:5]) if due else ""))
+    if habits:
+        lines.append("- Habits: " + ", ".join(
+            f"{h['name']} (streak {h['streak']}, last {h['last_done']})" for h in habits))
+    try:
+        import dsa
+        lines.extend("- " + ln for ln in dsa.briefing_lines())
+    except Exception:
+        pass
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    print(daily_briefing())
+    print(json.dumps(recent_activity(5), indent=2))

@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Jarvis Control Center</title>
+<style>
+  :root { --bg:#0b0f17; --panel:#131a26; --accent:#4fc3f7; --text:#dde6f2; }
+  * { box-sizing:border-box; margin:0; }
+  body { background:var(--bg); color:var(--text); font:15px/1.5 'Segoe UI',system-ui,sans-serif; display:flex; height:100vh; }
+  #chat { flex:1; display:flex; flex-direction:column; border-right:1px solid #1e293b; }
+  #log { flex:1; overflow-y:auto; padding:16px; }
+  .msg { margin:8px 0; padding:10px 14px; border-radius:10px; max-width:75%; white-space:pre-wrap; }
+  .user { background:#1e3a5f; margin-left:auto; }
+  .bot  { background:var(--panel); }
+  .sys  { color:#7dd3fc; font-size:13px; background:none; padding:2px 14px; }
+  #inputbar { display:flex; padding:10px; gap:8px; background:var(--panel); }
+  #input { flex:1; padding:10px 14px; border-radius:8px; border:1px solid #2b3b52; background:#0f1722; color:var(--text); font-size:15px; }
+  button { padding:10px 18px; border:0; border-radius:8px; background:var(--accent); color:#04121c; font-weight:600; cursor:pointer; }
+  #side { width:340px; overflow-y:auto; padding:16px; }
+  #dsa { width:340px; overflow-y:auto; padding:16px; border-left:1px solid #1e293b; }
+  .bar { height:10px; border-radius:5px; background:#1a2436; overflow:hidden; margin:2px 0 8px; }
+  .bar > div { height:100%; background:var(--accent); border-radius:5px; }
+  .bar.warn > div { background:#fbbf24; } .bar.bad > div { background:#f87171; }
+  .row { display:flex; gap:6px; margin:6px 0; flex-wrap:wrap; }
+  .row input, .row select { flex:1; min-width:60px; padding:7px; border-radius:6px; border:1px solid #2b3b52; background:#0f1722; color:var(--text); font-size:13px; }
+  .chip { display:inline-block; padding:1px 8px; border-radius:10px; font-size:11px; background:#1e293b; color:#fbbf24; margin-right:4px; }
+  h3 { color:var(--accent); margin:14px 0 6px; font-size:14px; text-transform:uppercase; letter-spacing:1px; }
+  ul { list-style:none; }
+  li { padding:5px 0; border-bottom:1px solid #1a2436; font-size:14px; }
+  .muted { color:#8aa0bb; font-size:12px; }
+  #status { padding:6px 14px; font-size:12px; color:#8aa0bb; background:var(--panel); }
+</style>
+</head>
+<body>
+<div id="chat">
+  <div id="log"></div>
+  <div id="inputbar">
+    <input id="input" placeholder="Command me… e.g. 'remind me to call mom tomorrow at 6pm'" autofocus>
+    <button onclick="send()">Send</button>
+  </div>
+  <div id="status">connecting…</div>
+</div>
+<div id="side">
+  <h3>⚠ Approvals</h3><ul id="approvals"><li class="muted">—</li></ul>
+  <h3>Open Tasks</h3><ul id="tasks"><li class="muted">—</li></ul>
+  <h3>Reminders</h3><ul id="reminders"><li class="muted">—</li></ul>
+  <h3>Phone</h3><ul id="phone"><li class="muted">—</li></ul>
+  <h3>Recent Activity</h3><ul id="activity"><li class="muted">—</li></ul>
+</div>
+<div id="dsa">
+  <h3>DSA Session <span id="dsStage" class="chip">idle</span></h3>
+  <div class="row"><button style="flex:1" onclick="dsAction('start',{concept:document.getElementById('dsaConcept').value})">▶ Assisted</button>
+    <button style="flex:1" onclick="dsAction('start',{mode:'cold',concept:document.getElementById('dsaConcept').value})">🥶 Cold solve</button></div>
+  <div id="dsProblem" class="small"></div>
+  <div class="row" id="dsGuessRow" style="display:none"><input id="dsGuess" placeholder="pattern? (e.g. Binary Search)">
+    <button onclick="dsAction('guess',{guessed:document.getElementById('dsGuess').value})">Guess</button></div>
+  <div class="row" id="dsExplainRow" style="display:none"><input id="dsExplain" placeholder="your approach in 2-3 sentences">
+    <button onclick="dsAction('explain',{text:document.getElementById('dsExplain').value})">Send</button></div>
+  <div class="row" id="dsHintRow" style="display:none"><button onclick="dsAction('hint',{})">💡 Hint</button></div>
+  <div id="dsSkeleton"></div>
+  <textarea id="dsCode" rows="8" style="width:100%;font:12px Consolas,monospace;background:#0f1722;color:var(--text);border:1px solid #2b3b52;border-radius:6px;padding:6px" placeholder="your C++ here…"></textarea>
+  <div class="row"><button style="flex:1" onclick="dsSubmit()">⏵ Compile & Test</button>
+    <button onclick="dsAction('viva',{})">🎙 Viva</button>
+    <button onclick="dsAction('end',{})">End</button></div>
+  <div class="row" id="dsVivaRow" style="display:none"><input id="dsVivaScores" placeholder="concept,logic,complexity,edge (out of 10)">
+    <button onclick="dsViva()">Grade</button></div>
+  <div id="dsTests" class="small"></div>
+  <div id="dsMsg" class="small muted"></div>
+  <h3>Execution <span id="dsStepNo" class="chip">0/0</span>
+    <button style="float:right" onclick="dsStep(-1)">◀</button>
+    <button style="float:right" onclick="dsStep(1)">▶</button></h3>
+  <div id="dsViz" class="small">— run code to visualize your execution —</div>
+  <h3>DSA Skill: <span id="dsaOverall">—</span></h3>
+  <div id="dsaBrain"></div>
+  <h3>Next Up</h3><div id="dsaNext" class="muted">—</div>
+  <h3>Due Revisions</h3><ul id="dsaDue"><li class="muted">—</li></ul>
+  <h3>Recurring Mistakes</h3><div id="dsaMistakes" class="muted">—</div>
+  <h3>Log Attempt</h3>
+  <div class="row"><input id="dsaTitle" placeholder="Problem title">
+    <select id="dsaConcept"></select></div>
+  <div class="row"><select id="dsaDiff"><option>easy</option><option selected>medium</option><option>hard</option></select>
+    <select id="dsaPass"><option value="1">pass</option><option value="0">fail</option></select>
+    <input id="dsaScore" type="number" min="0" max="100" placeholder="0-100"></div>
+  <div class="row"><input id="dsaTime" type="number" min="0" placeholder="min">
+    <input id="dsaHints" type="number" min="0" placeholder="hints">
+    <input id="dsaMistake" placeholder="mistake (optional)"></div>
+  <div class="row"><button style="flex:1" onclick="logAttempt()">Log it</button></div>
+  <div id="dsaMsg" class="muted"></div>
+</div>
+<script>
+const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+const ws = new WebSocket(wsProto + '://' + location.host + '/agent/ws');
+function add(cls, text){ const d=document.createElement('div'); d.className='msg '+cls;
+  d.textContent=text; document.getElementById('log').appendChild(d);
+  document.getElementById('log').scrollTop = 1e9; }
+ws.onopen = () => { document.getElementById('status').textContent = 'connected'; refresh(); };
+ws.onclose = () => document.getElementById('status').textContent = 'disconnected — refresh';
+ws.onmessage = e => { const m = JSON.parse(e.data);
+  if (m.status === 'started') add('sys','⚙ working: ' + m.command);
+  else { add('bot', m.summary || '(no response)'); refresh(); } };
+function send(){ const i=document.getElementById('input'); if(!i.value.trim())return;
+  add('user', i.value); ws.send(i.value); i.value=''; }
+document.getElementById('input').addEventListener('keydown', e=>{ if(e.key==='Enter') send(); });
+async function decide(id, decision){
+  await fetch(`/permissions/${id}/${decision}`, {method:'POST'}); refresh(); }
+
+const DSA_CONCEPTS = ["Arrays","Hashing","Linked List","Stacks & Queues","Binary Search",
+  "Recursion","Trees","Heaps","Graphs","Greedy","DP","Tries"];
+document.getElementById('dsaConcept').innerHTML =
+  DSA_CONCEPTS.map(c=>`<option>${c}</option>`).join('');
+
+async function logAttempt(){
+  const body = {
+    title: document.getElementById('dsaTitle').value.trim(),
+    concept: document.getElementById('dsaConcept').value,
+    passed: document.getElementById('dsaPass').value === '1',
+    score: parseInt(document.getElementById('dsaScore').value || '0'),
+    difficulty: document.getElementById('dsaDiff').value,
+    time_min: parseFloat(document.getElementById('dsaTime').value) || null,
+    hints_used: parseInt(document.getElementById('dsaHints').value || '0'),
+    mistake: document.getElementById('dsaMistake').value.trim() };
+  if (!body.title) { document.getElementById('dsaMsg').textContent = 'need a title'; return; }
+  const r = await (await fetch('/dsa/attempt', {method:'POST',
+    headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)})).json();
+  document.getElementById('dsaMsg').textContent = r.message || 'logged';
+  document.getElementById('dsaTitle').value = '';
+  refresh();
+}
+
+let dsSteps = [], dsStepIdx = 0;
+async function dsAction(action, payload){
+  const r = await (await fetch('/dsa/session', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({action, payload})})).json();
+  document.getElementById('dsMsg').textContent = r.message || '';
+  if (r.skeleton) document.getElementById('dsCode').value = r.skeleton;
+  if (r.tests) dsRenderTests(r.tests);
+  if (r.trace_steps) { dsSteps = r.trace_steps; dsStepIdx = 0; dsRenderStep(); }
+  refreshDsa();
+}
+async function dsSubmit(){
+  const code = document.getElementById('dsCode').value;
+  if (!code.trim()) return;
+  await dsAction('submit', {code});
+}
+async function dsViva(){
+  const raw = document.getElementById('dsVivaScores').value.split(',').map(x=>parseInt(x)||0);
+  const keys = ['concept','logic','complexity','edge_cases'];
+  const scores = {}; keys.forEach((k,i)=>scores[k]=raw[i]||0);
+  await dsAction('finish', {scores});
+}
+function dsRenderTests(t){
+  document.getElementById('dsTests').innerHTML =
+    `<div>${t.all_passed ? '✓' : '✗'} ${t.passed}/${t.total} tests · avg ${Math.round(t.avg_time_ms||0)} ms</div>` +
+    (t.compile_error ? `<div class="muted">${t.compile_error.slice(0,300)}</div>` :
+      t.results.map(r=>`<div class="muted">test ${r.test}: ${r.passed?'✓':'✗'}${r.timeout?' (TIMEOUT)':''} expected '${(r.expected||'').slice(0,40)}' got '${(r.got||'').slice(0,40)}'</div>`).join(''));
+}
+function dsStep(d){
+  if (!dsSteps.length) return;
+  dsStepIdx = Math.max(0, Math.min(dsSteps.length-1, dsStepIdx + d));
+  dsRenderStep();
+}
+function dsRenderStep(){
+  document.getElementById('dsStepNo').textContent = `${dsSteps.length ? dsStepIdx+1 : 0}/${dsSteps.length}`;
+  const el = document.getElementById('dsViz');
+  const upto = dsSteps.slice(0, dsStepIdx+1);
+  // cumulative vars + latest array state
+  const vars = {}, arrs = {};
+  for (const st of upto){
+    if (st.step) ; // label
+    if (st.var) Object.assign(vars, st.var);
+    if (st.array) arrs[st.array.name] = st.array;
+  }
+  const label = (upto.length && upto[upto.length-1].step) ? upto[upto.length-1].step : '';
+  let html = label ? `<div>▶ ${label}</div>` : '';
+  for (const [k,v] of Object.entries(arrs)){
+    const n = +v.n;
+    html += `<div style="font:12px Consolas,monospace;white-space:pre;background:#0f1722;border-radius:6px;padding:6px;margin:4px 0">`;
+    html += [...Array(n).keys()].map(i=>String(v.v[i]??'').padStart(4)).join('');
+    html += '\n';
+    const marks = {}; (v.ptr||[]).forEach(p=>{ (marks[p.i] = marks[p.i]||[]).push(p.n); });
+    html += [...Array(n).keys()].map(i=>{
+      const names = marks[i]; if (!names) return '    ';
+      const tag = names.join('').slice(0,3);
+      return (tag==='lo'?'L':tag==='hi'?'H':tag==='mid'?'M':tag[0].toUpperCase()).padEnd(4); }).join('');
+    html += `</div>`;
+  }
+  for (const [k,v] of Object.entries(vars)) html += `<div>${k} = ${v}</div>`;
+  el.innerHTML = html || '— run code to visualize your execution —';
+}
+async function refreshDsa(){
+  try {
+    // --- session state ---
+    const s = await (await fetch('/dsa/session')).json();
+    document.getElementById('dsStage').textContent = s.stage || 'idle';
+    document.getElementById('dsProblem').innerHTML = s.problem
+      ? `<b>${s.problem.title}</b> <span class="muted">${s.problem.concept} · ${s.problem.difficulty} · ${s.mode||''}</span><br>${s.problem.statement}`
+      : '';
+    document.getElementById('dsGuessRow').style.display = s.stage==='recognize'?'flex':'none';
+    document.getElementById('dsExplainRow').style.display = s.stage==='understand'?'flex':'none';
+    document.getElementById('dsHintRow').style.display = s.stage==='scaffold'?'flex':'none';
+    document.getElementById('dsVivaRow').style.display = s.stage==='viva'?'flex':'none';
+    if (s.skeleton && !document.getElementById('dsCode').value)
+      document.getElementById('dsCode').value = s.skeleton;
+    dsSteps = s.state?.last_result?.trace_steps || s.state?.trace_steps || dsSteps;
+    if (s.state?.last_result?.results) dsRenderTests(s.state.last_result);
+    dsRenderStep();
+
+    const p = await (await fetch('/dsa/profile')).json();
+    document.getElementById('dsaOverall').textContent = `${p.overall}/100 · ${p.problems_solved} solved`;
+    const entries = Object.entries(p.concepts);
+    document.getElementById('dsaBrain').innerHTML = entries.map(([c,m])=>{
+      const cls = m >= 60 ? '' : (m >= 30 ? 'warn' : 'bad');
+      return `<div class="small">${c} <span class="muted">${m}%</span>
+        <div class="bar ${cls}"><div style="width:${m}%"></div></div></div>`; }).join('');
+    const rec = await (await fetch('/dsa/recommendation')).json();
+    document.getElementById('dsaNext').textContent = rec.recommendation;
+    const due = await (await fetch('/dsa/reviews')).json();
+    document.getElementById('dsaDue').innerHTML = due.length
+      ? due.slice(0,6).map(x=>`<li>${x.title}<div class="muted">${x.concept} · due ${x.next_review}</div></li>`).join('')
+      : '<li class="muted">nothing due</li>';
+    const ms = await (await fetch('/dsa/mistakes')).json();
+    document.getElementById('dsaMistakes').innerHTML = ms.filter(m=>m.status!=='fixed').slice(0,5)
+      .map(m=>`<div><span class="chip">x${m.times_seen} ${m.status}</span>${m.concept}: ${m.description}</div>`).join('')
+      || 'none recorded';
+  } catch(e) {}
+}
+async function refresh(){
+  try {
+    const ap = await (await fetch('/permissions/pending')).json();
+    document.getElementById('approvals').innerHTML = ap.length
+      ? ap.map(x=>`<li>${x.tool} <span class="muted">risk: ${x.risk}</span><br>
+          <button onclick="decide(${x.id},'approved')">✓</button>
+          <button onclick="decide(${x.id},'denied')">✗</button>
+          <div class="muted">${JSON.stringify(x.args).slice(0,120)}</div></li>`).join('')
+      : '<li class="muted">none pending</li>';
+    const t = await (await fetch('/memory/tasks')).json();
+    document.getElementById('tasks').innerHTML = t.length
+      ? t.slice(0,8).map(x=>`<li>${x.title}<div class="muted">${x.due||''}</div></li>`).join('')
+      : '<li class="muted">nothing open</li>';
+    const r = await (await fetch('/memory/reminders')).json();
+    document.getElementById('reminders').innerHTML = r.length
+      ? r.slice(0,8).map(x=>`<li>${x.text}<div class="muted">${x.fire_at} (${x.repeat})</div></li>`).join('')
+      : '<li class="muted">none scheduled</li>';
+    const p = await (await fetch('/phone/state')).json();
+    document.getElementById('phone').innerHTML =
+      `<li>${p.connected ? '🟢 connected' : '🔴 disconnected'} ${p.device||''}
+       <div class="muted">battery: ${p.battery_level ?? '—'}</div></li>`;
+    const a = await (await fetch('/memory/activity')).json();
+    document.getElementById('activity').innerHTML = a.slice(0,8).map(x=>
+      `<li>${x.kind}<div class="muted">${x.ts}</div></li>`).join('') || '<li class="muted">—</li>';
+  } catch(e) {}
+}
+setInterval(refresh, 10000);
+setInterval(refreshDsa, 30000); refreshDsa();
+</script>
+</body>
+</html>
