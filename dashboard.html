@@ -45,6 +45,7 @@
   <h3>Open Tasks</h3><ul id="tasks"><li class="muted">—</li></ul>
   <h3>Reminders</h3><ul id="reminders"><li class="muted">—</li></ul>
   <h3>Phone</h3><ul id="phone"><li class="muted">—</li></ul>
+  <h3>Reliability</h3><ul id="bench"><li class="muted">—</li></ul>
   <h3>Recent Activity</h3><ul id="activity"><li class="muted">—</li></ul>
 </div>
 <div id="dsa">
@@ -249,6 +250,13 @@ async function refresh(){
     const a = await (await fetch('/memory/activity')).json();
     document.getElementById('activity').innerHTML = a.slice(0,8).map(x=>
       `<li>${x.kind}<div class="muted">${x.ts}</div></li>`).join('') || '<li class="muted">—</li>';
+    const b = await (await fetch('/bench/report')).json();
+    document.getElementById('bench').innerHTML = b.message
+      ? '<li class="muted">no runs yet — say "run the benchmark"</li>'
+      : `<li><b>${b.overall_pct}%</b> over ${b.runs} runs
+          <div class="muted">${Object.entries(b.by_category).map(([c,s])=>`${c} ${s}`).join(' · ')}</div>
+          <div class="muted">avg ${b.avg_latency_ms} ms · ${b.avg_tokens} tok · ${b.avg_steps} steps</div>
+          ${b.most_common_failures?.length ? `<div class="muted">⚠ ${b.most_common_failures[0]}</div>` : ''}</li>`;
   } catch(e) {}
 }
 setInterval(refresh, 10000);

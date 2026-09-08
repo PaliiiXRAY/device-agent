@@ -233,6 +233,51 @@ def dsa_run(r: DsaRun):
     return sandbox.run_tests(r.code, r.tests, timeout_ms=r.timeout_ms, trace=True)
 
 
+# ---------- Phase 6: state / projects / benchmarks ----------
+@app.get("/state")
+def full_state():
+    import jarvis_state
+    return jarvis_state.get_state(force=True)
+
+
+@app.get("/projects")
+def projects_index():
+    import projects
+    return projects.get_index()
+
+
+@app.post("/projects/scan")
+def projects_scan():
+    import projects
+    return projects.scan_index()
+
+
+@app.get("/bench/tasks")
+def bench_tasks():
+    import benchmarks
+    return {"tasks": [{"id": t["id"], "category": t["category"],
+                       "prompt": t["prompt"], "safe": t["safe"]}
+                      for t in benchmarks.GOLDEN_TASKS]}
+
+
+@app.get("/bench/report")
+def bench_report():
+    import benchmarks
+    return benchmarks.report()
+
+
+class BenchRun(BaseModel):
+    mode: str = "probe"
+    category: str = ""
+    task_ids: list[str] | None = None
+
+
+@app.post("/bench/run")
+def bench_run(b: BenchRun):
+    import benchmarks
+    return benchmarks.run(task_ids=b.task_ids, mode=b.mode, category=b.category)
+
+
 # ---------- tools / skills ----------
 @app.get("/skills")
 def list_skills():

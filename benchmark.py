@@ -285,8 +285,9 @@ def bench_planner() -> Domain:
         lambda **kw: (_ for _ in ()).throw(RuntimeError("simulated 500")))
     t0 = time.perf_counter()
     try:
-        msg, backend = agent_brain._chat(failing_primary, "gpt-fake",
-                                         [{"role": "user", "content": "hi"}], tools=[])
+        out = agent_brain._chat(failing_primary, "gpt-fake",
+                                [{"role": "user", "content": "hi"}], tools=[])
+        msg, backend = out[0], out[1]
         ok = backend.startswith("ollama") and msg.content == "recovered via fallback"
         detail = f"primary 500 -> '{backend}' answered"
     except Exception as e:

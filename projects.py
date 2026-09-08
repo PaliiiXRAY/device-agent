@@ -27,6 +27,7 @@ _lock = threading.Lock()
 _MAX_DEPTH = 2          # directory levels below a root
 _MAX_FILE_READ = 40000  # bytes when sniffing languages
 _SCAN_TIMEOUT_S = 120
+TEST_MARKERS = ["pytest.ini", "tests", "test", "__tests__"]
 
 
 def _db() -> sqlite3.Connection:
@@ -141,17 +142,23 @@ def _index_repo(path: str) -> dict | None:
     last_commit = _git(path, ["log", "-1", "--pretty=%s"]) or ""
     last_commit_ts = _git(path, ["log", "-1", "--pretty=%ci"]) or ""
     commit_count = _git(path, ["rev-list", "--count", "HEAD"]) or "0"
-    has_tests = int(any(os.path.exists(os.path.join(path, m))
-                        or e.lower().startswith("test")
-                        for m in TEST_MARKERS
-                        for e in os.listdir(path) if os.path.isdir(path)))
+    try:
+        entries = set(os.listdir(path))
+    except OSError:
+        entries = set()
+    has_tests = int(bool(entries & set(TEST_MARKERS))
+                    or any(e.lower().startswith("test") for e in entries))
     langs = _detect_languages(path)
     todos = _count_todos(path)
     row = {"path": path, "name": name, "languages": json.dumps(langs),
            "branch": branch, "dirty": 1 if status.strip() else 0,
            "last_commit": last_commit[:300], "last_commit_ts": last_commit_ts[:32],
-           "last_activity": max(last_commit_ts[:19], _mtime(path), default=""),
+           "last_activity": max([last_commit_ts[:19], _mtime(path)] or [""]),
            "has_tests": has_tests, "todos": todos, "indexed_at": _now()}
+    vals = (row["path"], row["name"], row["languages"], row["branch"],
+            row["dirty"], row["last_commit"], row["last_commit_ts"],
+            row["last_activity"], row["has_tests"], row["todos"],
+            row["indexed_at"])
     with _lock:
         _db().execute(
             "INSERT INTO projects(path,name,languages,branch,dirty,last_commit,"
@@ -160,10 +167,7 @@ def _index_repo(path: str) -> dict | None:
             "ON CONFLICT(path) DO UPDATE SET name=?, languages=?, branch=?, "
             "dirty=?, last_commit=?, last_commit_ts=?, last_activity=?, "
             "has_tests=?, todos=?, indexed_at=?",
-            (row["path"], row["name"], row["languages"], row["branch"],
-             row["dirty"], row["last_commit"], row["last_commit_ts"],
-             row["last_activity"], row["has_tests"], row["todos"],
-             row["indexed_at"]) * 2)
+            vals + vals[1:])
         _conn.commit()
     return row
 

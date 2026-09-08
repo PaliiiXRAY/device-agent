@@ -446,3 +446,62 @@ def advance(sess_id: int, action: str, payload: dict, prefix: str = "") -> dict:
 def _problem(pid) -> dict:
     row = _db().execute("SELECT * FROM dsa_bank WHERE id=?", (pid,)).fetchone()
     return dict(row)
+
+
+# ---------- dynamic viva dossier ----------
+def viva_dossier() -> dict:
+    """Everything the LLM needs to generate a PERSONALIZED viva tree instead
+    of fixed questions: problem, user's code, execution trace summary, test
+    results, the user's own claim history, weaknesses and past mistakes.
+    The brain composes escalating questions from this; dsa_viva_grade or
+    session finish records the outcome."""
+    sess = current_session()
+    if not sess or not sess["problem_id"]:
+        return {"error": "No active session — start one and submit code first."}
+    p = _problem(sess["problem_id"])
+    state = _session_state(sess)
+    res = state.get("last_result") or {}
+    import dsa
+    prof = dsa.skill_profile()
+    concept_stats = prof["stats"].get(p["concept"], {})
+    fails = [m["description"] for m in dsa.list_mistakes(limit=10)
+             if m["concept"] == p["concept"]]
+    # squeeze the trace down to a story: first, middle, last steps
+    steps = res.get("trace_steps") or state.get("trace_steps") or []
+    trace_digest = steps[:5] + (["…"] if len(steps) > 10 else []) + steps[-5:] \
+        if len(steps) > 10 else steps
+    test_rows = [{k: r.get(k) for k in ("test", "passed", "expected", "got",
+                                         "time_ms", "timeout")}
+                 for r in res.get("results", [])]
+    return {
+        "problem": {"title": p["title"], "concept": p["concept"],
+                    "difficulty": p["difficulty"], "statement": p["statement"],
+                    "reference_aim": p["aim"],
+                    "signature": p["signature"]},
+        "user_code": (state.get("last_code") or "")[:4000] or None,
+        "test_results": {"passed": res.get("passed"), "total": res.get("total"),
+                         "all_passed": res.get("all_passed"),
+                         "avg_time_ms": res.get("avg_time_ms"),
+                         "cases": test_rows},
+        "execution_trace": trace_digest,
+        "mode": sess["mode"],
+        "hints_used": sess["hints_revealed"],
+        "learner_profile": {
+            "concept_mastery": prof["concepts"].get(p["concept"], 0),
+            "attempts": concept_stats.get("attempts", 0),
+            "pass_rate": concept_stats.get("pass_rate", 0),
+            "avg_hints": concept_stats.get("avg_hints", 0),
+            "weakest_concepts": prof["weakest"],
+            "past_mistakes_this_concept": fails[:5],
+        },
+        "instructions": (
+            "Generate an adaptive viva: 3-5 questions MAXIMUM, escalating. "
+            "Q1: why this approach/pattern. Then probe the invariant or a "
+            "complexity claim. Then target the learner's ACTUAL weak points "
+            "from learner_profile and past_mistakes (e.g. if boundaries weak, "
+            "ask what happens at the edges; if complexity weak, demand the "
+            "counting argument). Challenge one specific line of user_code. "
+            "Reject buzzwords: every answer that names a complexity must be "
+            "asked 'why' once. Grade each answer 0-10, and finish with "
+            "dsa_viva_grade or session finish using the scores."),
+    }

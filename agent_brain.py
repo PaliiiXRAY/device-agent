@@ -254,6 +254,30 @@ def run_agent(user_command: str, channel: str = "api", context: str = "") -> dic
 
             for call in msg.tool_calls:
                 args = json.loads(call.function.arguments or "{}")
+                # ---- confidence gate: ambiguous + high-stakes => ask, don't guess
+                import confidence
+                try:
+                    import jarvis_state
+                    conf_ctx = jarvis_state.get_state()
+                except Exception:
+                    conf_ctx = {}
+                if call.function.name in confidence.HIGH_STAKES_TOOLS:
+                    dec = confidence.score_command(user_command, conf_ctx,
+                                                   call.function.name)
+                    if dec["decision"] != "execute":
+                        gate = (f"Confidence gate: '{user_command}' scored "
+                                f"{dec['score']:.2f} ({dec['reason']}). Do NOT "
+                                "execute this tool on a guess. Ask the user one "
+                                "short clarifying question identifying the exact "
+                                "target, then retry after they answer.")
+                        log.append({"tool": call.function.name, "args": args,
+                                    "result": {"error": gate}, "backend": backend,
+                                    "confidence": dec})
+                        memory.log_activity("confidence_gate",
+                                            f"{call.function.name} blocked: {dec}")
+                        messages.append({"role": "tool", "tool_call_id": call.id,
+                                         "content": json.dumps({"error": gate})})
+                        continue
                 _speak_hud({"status": "tool", "tool": call.function.name, "args": args})
                 result = tools_schema.execute_tool(call.function.name, args, channel)
                 log.append({"tool": call.function.name, "args": args,
