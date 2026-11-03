@@ -50,9 +50,18 @@ class HUD(threading.Thread):
         mode_lbl = tk.Label(root, text="mode: normal", fg=colors["dim"], bg=colors["bg"],
                             font=("Consolas", 9))
         mode_lbl.pack(anchor="w", padx=12)
-        title = tk.Label(root, text="—", fg=colors["dim"], bg=colors["bg"],
-                         font=("Consolas", 10), wraplength=310, justify="left")
-        title.pack(anchor="w", padx=12, pady=(4, 0))
+        energy_lbl = tk.Label(root, text="🔊 —", fg=colors["dim"], bg=colors["bg"],
+                              font=("Consolas", 9))
+        energy_lbl.pack(anchor="w", padx=12)
+        heard_lbl = tk.Label(root, text="🎤 heard: —", fg=colors["dim"], bg=colors["bg"],
+                             font=("Consolas", 9), wraplength=310, justify="left")
+        heard_lbl.pack(anchor="w", padx=12, pady=(2, 0))
+        asked_lbl = tk.Label(root, text="🧠 you asked: —", fg=colors["dim"], bg=colors["bg"],
+                             font=("Consolas", 9), wraplength=310, justify="left")
+        asked_lbl.pack(anchor="w", padx=12, pady=(2, 0))
+        title = tk.Label(root, text="💬 says: —", fg=colors["dim"], bg=colors["bg"],
+                         font=("Consolas", 9), wraplength=310, justify="left")
+        title.pack(anchor="w", padx=12, pady=(2, 0))
         detail = tk.Label(root, text="", fg=colors["dim"], bg=colors["bg"],
                           font=("Consolas", 9), wraplength=310, justify="left")
         detail.pack(anchor="w", padx=12, pady=(2, 0))
@@ -69,7 +78,7 @@ class HUD(threading.Thread):
                           f"{root.winfo_y() + e.y - root._dy}")
 
         root.bind("<h>", toggle)
-        for w in (status, title, detail):
+        for w in (status, title, detail, heard_lbl, asked_lbl, energy_lbl, mode_lbl):
             w.bind("<Button-1>", drag_start)
             w.bind("<B1-Motion>", drag_move)
             w.bind("<Double-Button-1>", lambda e: root.destroy())
@@ -81,20 +90,30 @@ class HUD(threading.Thread):
                     st = ev.get("status", "")
                     if st == "planning":
                         status.config(text=f"● {config.ASSISTANT_NAME.upper()}  planning", fg=colors["accent"])
-                        title.config(text=(ev.get("plan") or "thinking…")[:300])
+                        title.config(text=f"💬 says: {ev.get('plan') or 'thinking…'}"[:300])
                         detail.config(text="")
                     elif st == "tool":
                         args = json.dumps(ev.get("args", {}))[:160]
                         status.config(text=f"● {config.ASSISTANT_NAME.upper()}  working", fg=colors["ok"])
-                        title.config(text=f"{ev.get('tool', '')}")
+                        title.config(text=f"💬 says: {ev.get('tool', '')}")
                         detail.config(text=args)
                     elif st == "done":
                         status.config(text=f"● {config.ASSISTANT_NAME.upper()}  idle", fg=colors["accent"])
-                        title.config(text="✓ complete")
+                        title.config(text="💬 says: ✓ complete")
                         detail.config(text="")
                     elif st == "error":
                         status.config(text=f"● {config.ASSISTANT_NAME.upper()}  error", fg=colors["err"])
                         detail.config(text=ev.get("detail", "")[:200])
+                    if "heard" in ev:
+                        heard_lbl.config(text=f"🎤 heard: {ev.get('heard')}"[:200])
+                    if "asked" in ev:
+                        asked_lbl.config(text=f"🧠 you asked: {ev.get('asked')}"[:200])
+                    if "says" in ev:
+                        title.config(text=f"💬 says: {ev.get('says')}"[:200])
+                    if "energy" in ev:
+                        e = float(ev.get("energy") or 0)
+                        bars = "▁▂▃▄▅▆▇"[min(7, int(e * 12))]
+                        energy_lbl.config(text=f"🔊 {bars} {e:.4f}")
             except Exception:
                 pass
             import modes

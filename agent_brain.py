@@ -49,6 +49,11 @@ available tools. One line per step, no preamble."""
 
 MAX_STEPS = 30
 MAX_TOOL_RETRIES = 3     # per-tool consecutive failure attempts before giving up
+# Hard wall-clock budget so a voice command never leaves the user in silence.
+# Small models sometimes chain tool calls for minutes; we cut them off and
+# report progress instead.
+DEFAULT_MAX_SECONDS = int(__import__("os").getenv("AGENT_MAX_SECONDS", "45"))
+VOICE_MAX_SECONDS = int(__import__("os").getenv("AGENT_VOICE_MAX_SECONDS", "30"))
 
 RECOVERY_PROMPT = ("The previous tool call FAILED. Do not repeat it identically. "
                    "Diagnose the cause, then either retry with a different approach "
@@ -59,19 +64,28 @@ RECOVERY_PROMPT = ("The previous tool call FAILED. Do not repeat it identically.
 SIMPLE_MAX_WORDS = int(__import__("os").getenv("ROUTE_SIMPLE_MAX_WORDS", "6"))
 FAST_MODEL = __import__("os").getenv("LLM_MODEL_FAST", "")
 
-_speak_hooks: dict[str, object] = {}
+_speak_hooks: dict[str, list] = {}
 _hook_lock = threading.Lock()
 
 
 def set_speak_hook(channel: str, fn):
+    """Register a listener for a channel. Multiple listeners can share one
+    channel (e.g. the HUD overlay AND the dashboard SSE both listen to 'hud')."""
     with _hook_lock:
-        _speak_hooks[channel] = fn
+        _speak_hooks.setdefault(channel, [])
+        if fn not in _speak_hooks[channel]:
+            _speak_hooks[channel].append(fn)
+
+
+def clear_speak_hook(channel: str):
+    with _hook_lock:
+        _speak_hooks.pop(channel, None)
 
 
 def _speak(channel: str, text: str):
     with _hook_lock:
-        fn = _speak_hooks.get(channel)
-    if fn:
+        fns = list(_speak_hooks.get(channel, []))
+    for fn in fns:
         try:
             fn(text)
         except Exception:
@@ -160,6 +174,35 @@ def is_dangerous(text: str) -> bool:
     return any(p in t for p in config.DANGEROUS_PATTERNS)
 
 
+def _rescue_pseudo_tool_call(content: str):
+    """Small models often emit a tool call as *plain JSON text* in the message
+    body instead of the structured `tool_calls` field. If we treat that text as
+    the final answer, the assistant speaks raw JSON. Detect that shape and
+    return (name, args) so the caller can execute it for real; else None."""
+    s = (content or "").strip()
+    if not s.startswith("{") or not s.endswith("}"):
+        return None
+    try:
+        obj = json.loads(s)
+    except Exception:
+        return None
+    # shapes: {"name": "...", "parameters"/"arguments": {...}} or {"function": {...}}
+    name = obj.get("name") or (obj.get("function") or {}).get("name")
+    args = obj.get("parameters") or obj.get("arguments") or (obj.get("function") or {}).get("arguments")
+    if not name:
+        return None
+    valid_names = {t["name"] for t in tools_schema.TOOLS
+                   if isinstance(t, dict) and "name" in t}
+    if name not in valid_names:
+        return None
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = {}
+    return name, args or {}
+
+
 def _route_model(user_command: str, phase: str) -> str:
     """Cheap commands (short, single intent) and planning run on the fast
     model; everything else on the strong model. Saves tokens aggressively."""
@@ -172,8 +215,11 @@ def _route_model(user_command: str, phase: str) -> str:
     return config.LLM_MODEL
 
 
-def run_agent(user_command: str, channel: str = "api", context: str = "") -> dict:
+def run_agent(user_command: str, channel: str = "api", context: str = "",
+              max_seconds: int = None) -> dict:
     """Execute a natural-language command. Returns {'summary', 'plan', 'log'}."""
+    if max_seconds is None:
+        max_seconds = VOICE_MAX_SECONDS if channel == "voice" else DEFAULT_MAX_SECONDS
     if not user_command.strip():
         return {"summary": "Empty command.", "plan": "", "log": []}
     if is_dangerous(user_command) and not config.ALLOW_DANGEROUS:
@@ -193,7 +239,9 @@ def run_agent(user_command: str, channel: str = "api", context: str = "") -> dic
     agent_brain_event = {"status": "planning", "plan": plan_text}
     _speak_hud(agent_brain_event)
 
-    history = memory.recent_messages(channel, limit=12)
+    # For voice, keep only last few turns to avoid ghost history loops
+    hist_limit = 4 if channel == "voice" else 12
+    history = memory.recent_messages(channel, limit=hist_limit)
     recall_ctx = semantic.recall_context(user_command, k=4)
     try:
         import context_engine
@@ -234,6 +282,18 @@ def run_agent(user_command: str, channel: str = "api", context: str = "") -> dic
 
     try:
         for _ in range(MAX_STEPS):
+            if _time.perf_counter() - _t0 > max_seconds:
+                budget_msg = (f"I hit my {max_seconds}-second time budget on that and "
+                              "stopped to avoid hanging. Here's where I got: "
+                              + (json.dumps(log[-2:]) if log else "no steps completed yet")
+                              + ". Want me to keep going or try a simpler approach?")
+                memory.log_message(channel, "assistant", budget_msg)
+                _speak_hud({"status": "timeout"})
+                return {"summary": budget_msg, "plan": plan_text, "log": log,
+                        "backend": backend, "timed_out": True,
+                        "metrics": {"steps": len(log), "retries": retries,
+                                    "latency_ms": int((_time.perf_counter() - _t0) * 1000),
+                                    "tokens": tokens}}
             msg, backend, usage = _chat(client, _route_model(user_command, "execute"),
                                         messages)
             tokens["prompt_tokens"] += usage["prompt_tokens"]
@@ -241,6 +301,24 @@ def run_agent(user_command: str, channel: str = "api", context: str = "") -> dic
             messages.append(msg)
 
             if not msg.tool_calls:
+                # small models sometimes write a tool call as plain JSON text;
+                # rescue it instead of speaking raw JSON to the user.
+                rescued = _rescue_pseudo_tool_call(msg.content)
+                if rescued and len(log) < MAX_STEPS - 1:
+                    name, args = rescued
+                    print(f"[agent] rescued text tool-call: {name}", flush=True)
+                    _speak_hud({"status": "tool", "tool": name, "args": args})
+                    result = tools_schema.execute_tool(name, args, channel)
+                    log.append({"tool": name, "args": args,
+                                "result": json.loads(result), "backend": backend,
+                                "rescued": True})
+                    memory.log_activity("tool",
+                                        f"[{channel}|{backend}] {name} {args} (rescued) -> "
+                                        + __import__("guard").redact(result[:300]))
+                    messages.append({"role": "assistant", "content": msg.content})
+                    messages.append({"role": "tool", "tool_call_id": f"rescued_{len(log)}",
+                                     "content": result})
+                    continue
                 summary = msg.content or "(done)"
                 memory.log_message(channel, "assistant", summary)
                 memory.log_activity("command", f"[{channel}|{backend}] {user_command}")

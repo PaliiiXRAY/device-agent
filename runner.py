@@ -11,7 +11,19 @@ Starts:
 Ctrl+C stops everything."""
 
 import os
+import sys
 import threading
+
+# Windows console defaults to cp1252, which cannot encode the banner's block
+# characters (and most emoji in tool output). Force UTF-8 where a real console
+# exists; pythonw.exe (hidden autostart) has no stdout, so skip it there.
+if sys.platform == "win32":
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None:
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
 import agent_brain
 import config

@@ -41,6 +41,12 @@
   <div id="status">connecting…</div>
 </div>
 <div id="side">
+  <h3>🎙 Voice</h3>
+  <div class="small muted" id="vHeard">🎤 heard: —</div>
+  <div class="small muted" id="vAsked">🧠 you asked: —</div>
+  <div class="small muted" id="vSays">💬 says: —</div>
+  <div class="bar"><div id="vBar" style="width:0%"></div></div>
+  <div class="small muted" id="vEnergy">🔊 —</div>
   <h3>⚠ Approvals</h3><ul id="approvals"><li class="muted">—</li></ul>
   <h3>Open Tasks</h3><ul id="tasks"><li class="muted">—</li></ul>
   <h3>Reminders</h3><ul id="reminders"><li class="muted">—</li></ul>
@@ -99,6 +105,21 @@ ws.onclose = () => document.getElementById('status').textContent = 'disconnected
 ws.onmessage = e => { const m = JSON.parse(e.data);
   if (m.status === 'started') add('sys','⚙ working: ' + m.command);
   else { add('bot', m.summary || '(no response)'); refresh(); } };
+const es = new EventSource('/events/stream');
+es.onmessage = e => {
+  try {
+    const ev = JSON.parse(e.data);
+    if (ev.heard) document.getElementById('vHeard').textContent = '🎤 heard: ' + ev.heard;
+    if (ev.asked) document.getElementById('vAsked').textContent = '🧠 you asked: ' + ev.asked;
+    if (ev.says) document.getElementById('vSays').textContent = '💬 says: ' + ev.says;
+    if (typeof ev.energy !== 'undefined') {
+      const bar = document.getElementById('vBar');
+      const txt = document.getElementById('vEnergy');
+      bar.style.width = Math.min(100, ev.energy * 300) + '%';
+      txt.textContent = '🔊 ' + ev.energy.toFixed(4);
+    }
+  } catch {}
+};
 function send(){ const i=document.getElementById('input'); if(!i.value.trim())return;
   add('user', i.value); ws.send(i.value); i.value=''; }
 document.getElementById('input').addEventListener('keydown', e=>{ if(e.key==='Enter') send(); });

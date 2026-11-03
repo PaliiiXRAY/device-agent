@@ -3,10 +3,14 @@
 import asyncio
 import json
 import os
+import threading
+import time
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
+
+from sse_starlette.sse import EventSourceResponse
 
 import agent_brain
 import config
@@ -15,6 +19,10 @@ import mobile_controller
 import tools_schema
 
 app = FastAPI(title=f"{config.ASSISTANT_NAME.capitalize()} Control Center")
+
+# voice event buffer for the dashboard's live feed (SSE)
+_voice_events: list = []
+_voice_lock = threading.Lock()
 
 
 class Command(BaseModel):
@@ -276,6 +284,33 @@ class BenchRun(BaseModel):
 def bench_run(b: BenchRun):
     import benchmarks
     return benchmarks.run(task_ids=b.task_ids, mode=b.mode, category=b.category)
+
+
+# ---------- voice events ----------
+def _voice_hook(ev_json: str):
+    try:
+        data = json.loads(ev_json) if isinstance(ev_json, str) else ev_json
+        with _voice_lock:
+            _voice_events.append({"data": json.dumps(data), "ts": time.time()})
+            if len(_voice_events) > 50:
+                _voice_events.pop(0)
+    except Exception:
+        pass
+
+agent_brain.set_speak_hook("hud", _voice_hook)
+
+
+@app.get("/events/stream")
+async def events_stream():
+    async def gen():
+        last = 0
+        while True:
+            with _voice_lock:
+                for i in range(last, len(_voice_events)):
+                    yield {"event": "message", "data": _voice_events[i]["data"]}
+                last = len(_voice_events)
+            await asyncio.sleep(0.3)
+    return EventSourceResponse(gen())
 
 
 # ---------- tools / skills ----------
