@@ -38,8 +38,11 @@ def _watch_clipboard():
     try:
         import pyperclip
         text = pyperclip.paste()
-        if text and text != _last_clip:
-            _last_clip = text
+        with _lock:
+            changed = bool(text and text != _last_clip)
+            if changed:
+                _last_clip = text
+        if changed:
             entry = {"ts": time.strftime("%H:%M:%S"), "text": text[:500]}
             kind = None
             low = text.lower()
@@ -71,7 +74,8 @@ def _watch_idle_and_window():
         lii = LASTINPUTINFO()
         lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
         ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii))
-        millis = ctypes.windll.kernel32.GetTickCount() - lii.dwTime
+        tick32 = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
+        millis = (tick32 - lii.dwTime) & 0xFFFFFFFF
         with _lock:
             _idle_seconds = millis // 1000
     except Exception:

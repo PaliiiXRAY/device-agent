@@ -25,6 +25,59 @@ if sys.platform == "win32":
             except Exception:
                 pass
 
+
+def _setup_rotating_log():
+    """Tee stdout/stderr into data/aarvi.log (2 MB x 3) so pythonw.exe autostart
+    runs keep inspectable logs instead of silently discarding output."""
+    import logging
+    from logging.handlers import RotatingFileHandler
+
+    log_dir = os.path.join(os.path.dirname(__file__), "data")
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, "aarvi.log")
+    handler = RotatingFileHandler(log_path, maxBytes=2 * 1024 * 1024, backupCount=3,
+                                  encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    logger = logging.getLogger("aarvi.stdio")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    if not logger.handlers:
+        logger.addHandler(handler)
+
+    class _TeeStream:
+        def __init__(self, orig, lock):
+            self.orig = orig
+            self.lock = lock
+            self._buf = ""
+
+        def write(self, data):
+            if self.orig is not None:
+                try:
+                    self.orig.write(data)
+                except Exception:
+                    pass
+            with self.lock:
+                self._buf += data
+                while "\n" in self._buf:
+                    line, self._buf = self._buf.split("\n", 1)
+                    if line.strip():
+                        logger.info(line)
+            return len(data)
+
+        def flush(self):
+            if self.orig is not None:
+                try:
+                    self.orig.flush()
+                except Exception:
+                    pass
+
+        def isatty(self):
+            return False
+
+    log_lock = threading.Lock()
+    sys.stdout = _TeeStream(sys.stdout, log_lock)
+    sys.stderr = _TeeStream(sys.stderr, log_lock)
+
 import agent_brain
 import config
 import memory
@@ -64,6 +117,7 @@ def banner():
 
 
 def main():
+    _setup_rotating_log()
     banner()
     memory.log_activity("startup", "runner.py started all services.")
 

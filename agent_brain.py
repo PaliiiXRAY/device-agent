@@ -214,6 +214,26 @@ def _fast_path(user_command: str) -> str | None:
     return None
 
 
+def _extract_unknown_tool_attempt(content: str) -> str | None:
+    """Detect when a model emitted a JSON tool-call for a nonexistent tool name."""
+    s = _strip_think(content)
+    if s.startswith("```"):
+        lines = [ln for ln in s.splitlines() if not ln.strip().startswith("```")]
+        s = "\n".join(lines).strip()
+    if ";" in s and s.startswith("{"):
+        s = s.split(";", 1)[0].strip()
+    if not s.startswith("{") or not s.endswith("}"):
+        return None
+    try:
+        obj = json.loads(s)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    name = obj.get("name") or (obj.get("function") or {}).get("name")
+    return str(name) if name else None
+
+
 def _rescue_pseudo_tool_call(content: str):
     """Small models often emit a tool call as *plain JSON text* in the message
     body instead of the structured `tool_calls` field. If we treat that text as
@@ -329,7 +349,7 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
     if plan_text:
         messages.append({"role": "system", "content": f"Your plan:\n{plan_text}"})
     for h in history:
-        messages.append({"role": h["role"], "content": h["content"]})
+        messages.append({"role": h["role"], "content": (h["content"] or "")[:500]})
     messages.append({"role": "user", "content": user_command})
 
     log = []
@@ -339,6 +359,7 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
     memory.log_session_event(sess_id, f"Command [{channel}]: {user_command[:200]}")
     backend = "primary"
     fail_counts: dict[str, int] = {}
+    corrected_bad_json = False
     import time as _time
     _t0 = _time.perf_counter()
     tokens = {"prompt_tokens": 0, "completion_tokens": 0}
@@ -393,6 +414,18 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                     messages.append({"role": "tool", "tool_call_id": call_id,
                                      "content": result})
                     continue
+                if not corrected_bad_json:
+                    bad_name = _extract_unknown_tool_attempt(msg.content)
+                    if bad_name:
+                        corrected_bad_json = True
+                        avail = ", ".join(t["function"]["name"] for t in scoped_tools[:20])
+                        messages.pop()
+                        messages.append({
+                            "role": "system",
+                            "content": f"Tool '{bad_name}' does not exist. Use only one of: "
+                                       f"{avail}. Or answer the user in plain text without JSON.",
+                        })
+                        continue
                 summary = _strip_think(msg.content) or "(done)"
                 ok_steps = [
                     {"tool": e["tool"], "args": e["args"]}

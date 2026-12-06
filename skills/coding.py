@@ -31,7 +31,12 @@ def _diff(repo: str = DEFAULT_REPO) -> str:
 
 
 def _run_tests(repo: str = DEFAULT_REPO, cmd: str = "python -m pytest -x -q") -> str:
-    p = subprocess.run(cmd.split(), cwd=repo, capture_output=True, text=True,
+    import shlex
+    import sys
+    parts = shlex.split(cmd)
+    if parts and parts[0] in ("python", "python3"):
+        parts[0] = sys.executable
+    p = subprocess.run(parts, cwd=repo, capture_output=True, text=True,
                        timeout=600)
     tail = (p.stdout + p.stderr)[-2500:]
     return f"exit={p.returncode}\n{tail}"

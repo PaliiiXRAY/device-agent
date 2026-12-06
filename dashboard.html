@@ -50,6 +50,7 @@
   <div id="inputbar">
     <input id="input" placeholder="Command me… e.g. 'remind me to call mom tomorrow at 6pm'" autofocus>
     <button onclick="send()">Send</button>
+    <button style="background:#1e293b;color:var(--text)" onclick="document.getElementById('log').innerHTML=''">Clear</button>
   </div>
   <div id="status">connecting…</div>
 </div>
@@ -68,6 +69,8 @@
   <h3>Phone</h3><ul id="phone"><li class="muted">—</li></ul>
   <h3>Reliability</h3><ul id="bench"><li class="muted">—</li></ul>
   <h3>Recent Activity</h3><ul id="activity"><li class="muted">—</li></ul>
+  <h3>Runtime Logs <button style="float:right;padding:1px 8px;font-size:11px" onclick="refreshLogs()">↻</button></h3>
+  <pre id="logsBox" class="muted" style="max-height:130px;overflow:auto;background:#0f1722;padding:6px;border-radius:6px;white-space:pre-wrap;font:11px Consolas,monospace">—</pre>
 </div>
 <div id="dsa">
   <h3>DSA Session <span id="dsStage" class="chip">idle</span></h3>
@@ -320,6 +323,12 @@ async function refresh(){
           ${b.most_common_failures?.length ? `<div class="muted">⚠ ${esc(b.most_common_failures[0])}</div>` : ''}</li>`;
   } catch(e) {}
 }
+async function refreshLogs(){
+  try {
+    const lg = await (await fetch('/logs?lines=25')).json();
+    document.getElementById('logsBox').textContent = (lg.lines || []).join('\n') || '—';
+  } catch(e) {}
+}
 async function setMode(m){
   await fetch(`/mode/${encodeURIComponent(m)}`, {method:'POST'});
   refresh();
@@ -331,6 +340,7 @@ async function runMacro(name){
   refresh();
 }
 setInterval(refresh, 10000);
+setInterval(refreshLogs, 15000); refreshLogs();
 setInterval(refreshDsa, 30000); refreshDsa();
 </script>
 </body>

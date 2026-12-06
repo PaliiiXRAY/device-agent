@@ -83,12 +83,12 @@ def _watch_dsa():
         import dsa
         due = dsa.review_count()
         today = datetime.now().strftime("%Y-%m-%d")
+        cnt = dsa._db().execute(
+            "SELECT COUNT(*) FROM dsa_attempts WHERE ts LIKE ?",
+            (today + "%",)).fetchone()[0]
         with _state_lock:
             STATE["dsa_due_reviews"] = due
-            STATE["dsa_problems_today"] = sum(
-                1 for a in dsa._db().execute(
-                    "SELECT ts FROM dsa_attempts WHERE ts LIKE ?",
-                    (today + "%",)).fetchall())
+            STATE["dsa_problems_today"] = int(cnt or 0)
     except Exception as e:
         memory.log_activity("watcher_error", f"dsa: {e}")
 
@@ -108,12 +108,79 @@ def get_state() -> dict:
         return dict(STATE)
 
 
+def _eval_ast(node, ctx: dict):
+    """Strictly evaluate a whitelisted AST expression (no calls, attrs, or imports)."""
+    import ast
+    import operator
+
+    if isinstance(node, ast.Expression):
+        return _eval_ast(node.body, ctx)
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in ctx:
+            return ctx[node.id]
+        raise KeyError(node.id)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [_eval_ast(e, ctx) for e in node.elts]
+    if isinstance(node, ast.UnaryOp):
+        ops = {ast.Not: operator.not_, ast.USub: operator.neg, ast.UAdd: operator.pos}
+        fn = ops.get(type(node.op))
+        if fn is None:
+            raise ValueError("disallowed unary op")
+        return fn(_eval_ast(node.operand, ctx))
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            res = True
+            for v in node.values:
+                res = _eval_ast(v, ctx)
+                if not res:
+                    return res
+            return res
+        if isinstance(node.op, ast.Or):
+            res = False
+            for v in node.values:
+                res = _eval_ast(v, ctx)
+                if res:
+                    return res
+            return res
+    if isinstance(node, ast.BinOp):
+        ops = {
+            ast.Add: operator.add, ast.Sub: operator.sub,
+            ast.Mult: operator.mul, ast.Div: operator.truediv,
+            ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
+        }
+        fn = ops.get(type(node.op))
+        if fn is None:
+            raise ValueError("disallowed bin op")
+        return fn(_eval_ast(node.left, ctx), _eval_ast(node.right, ctx))
+    if isinstance(node, ast.Compare):
+        cmps = {
+            ast.Eq: operator.eq, ast.NotEq: operator.ne,
+            ast.Lt: operator.lt, ast.LtE: operator.le,
+            ast.Gt: operator.gt, ast.GtE: operator.ge,
+            ast.Is: operator.is_, ast.IsNot: operator.is_not,
+            ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b,
+        }
+        left = _eval_ast(node.left, ctx)
+        for op, comp in zip(node.ops, node.comparators):
+            fn = cmps.get(type(op))
+            if fn is None:
+                raise ValueError("disallowed comparator")
+            right = _eval_ast(comp, ctx)
+            if not fn(left, right):
+                return False
+            left = right
+        return True
+    raise ValueError(f"disallowed AST node: {type(node).__name__}")
+
+
 def _safe_eval(expr: str, ctx: dict) -> bool:
-    """Evaluate a condition with a bare context; no builtins, no dunder access."""
-    if any(bad in expr for bad in ("__", "import", "open(", "exec", "eval")):
-        return False
+    """Evaluate a condition safely via AST whitelist; never calls eval()."""
+    import ast
     try:
-        return bool(eval(expr, {"__builtins__": {}}, ctx))  # noqa: S307 - sandboxed ctx
+        tree = ast.parse(expr, mode="eval")
+        return bool(_eval_ast(tree, ctx))
     except Exception:
         return False
 
@@ -142,14 +209,18 @@ class EventBus(threading.Thread):
             if _safe_eval(rule["when_expr"], cur):
                 memory.mark_rule_fired(rule["id"], rule["cooldown_s"])
                 memory.log_activity("rule_fired", f"{rule['name']}: {rule['when_expr']}")
-                result = agent_brain.run_agent(
-                    rule["then_cmd"], channel="event",
-                    context=f"Rule '{rule['name']}' triggered automatically "
-                            f"(condition: {rule['when_expr']}).")
-                tools_schema.execute_tool(
-                    "desktop_notify",
-                    {"title": config.ASSISTANT_NAME.capitalize(),
-                     "message": f"Rule '{rule['name']}': {result['summary'][:120]}"})
+
+                def _run_rule(r=rule):
+                    result = agent_brain.run_agent(
+                        r["then_cmd"], channel="event",
+                        context=f"Rule '{r['name']}' triggered automatically "
+                                f"(condition: {r['when_expr']}).")
+                    tools_schema.execute_tool(
+                        "desktop_notify",
+                        {"title": config.ASSISTANT_NAME.capitalize(),
+                         "message": f"Rule '{r['name']}': {result['summary'][:120]}"})
+
+                threading.Thread(target=_run_rule, daemon=True, name="rule-runner").start()
 
         # built-in hard-wired events (no LLM needed)
         if prev.get("adb_connected") and not cur.get("adb_connected"):
@@ -180,12 +251,11 @@ def add_rule_checked(name: str, when_expr: str, then_cmd: str,
 
 
 def _is_future_expr(expr: str, ctx: dict) -> bool:
-    # battery thresholds etc. evaluate now only if the var exists; allow rules on
-    # vars currently None by trying with a synthetic realistic value
+    import ast
     synthetic = {k: (50 if k == "phone_battery" else (False if k == "adb_connected"
                 else v)) for k, v in ctx.items()}
     try:
-        eval(expr, {"__builtins__": {}}, synthetic)  # noqa: S307
+        _eval_ast(ast.parse(expr, mode="eval"), synthetic)
         return True
     except Exception:
         return False

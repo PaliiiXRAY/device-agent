@@ -174,6 +174,19 @@ def vault_names():
         return {"ok": False, "secrets": [], "error": str(e)}
 
 
+@app.get("/logs")
+def read_logs(lines: int = 80):
+    import guard
+    log_path = os.path.join(config.DATA_DIR, "aarvi.log")
+    n = max(1, min(500, int(lines)))
+    if os.path.exists(log_path):
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            tail = f.read().splitlines()[-n:]
+        return {"source": "aarvi.log", "lines": [guard.redact(ln) for ln in tail]}
+    acts = memory.recent_activity(min(n, 50))
+    return {"source": "activity", "lines": [guard.redact(f"{a['ts']} [{a['kind']}] {a['detail']}") for a in acts]}
+
+
 # ---------- modes ----------
 @app.get("/mode")
 def get_mode():

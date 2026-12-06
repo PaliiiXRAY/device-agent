@@ -264,3 +264,81 @@ def test_server_endpoints_and_vault(tmp_path, monkeypatch):
     assert isinstance(server.list_goals(), list)
     assert "macros" in server.list_macros()
 
+    from fastapi.testclient import TestClient
+    client = TestClient(server.app)
+    r = client.get("/logs?lines=10")
+    assert r.status_code == 200
+    assert "lines" in r.json()
+
+
+def test_event_bus_ast_sandbox():
+    import event_bus
+    ctx = {"phone_battery": 15, "adb_connected": True, "cpu_pct": 40, "hour": 10}
+    assert event_bus._safe_eval("phone_battery is not None and phone_battery < 20", ctx) is True
+    assert event_bus._safe_eval("hour >= 12 or cpu_pct > 90", ctx) is False
+    # Sandbox escapes must all evaluate to False
+    assert event_bus._safe_eval("().__class__.__base__", ctx) is False
+    assert event_bus._safe_eval("open('secret.txt')", ctx) is False
+    assert event_bus._safe_eval("[1 for _ in [1]]", ctx) is False
+
+
+def test_brain_unknown_tool_self_correction(monkeypatch):
+    class _FakeMsg:
+        def __init__(self, content="", tool_calls=None):
+            self.content = content
+            self.tool_calls = tool_calls
+
+    calls = {"n": 0}
+
+    def fake_chat(client, model, messages, tools=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _FakeMsg('{"name": "desktop_list_app_commands", "parameters": {}}'), "mock", {
+                "prompt_tokens": 10, "completion_tokens": 10
+            }
+        return _FakeMsg("I can open apps, check stats, and manage tasks."), "mock", {
+            "prompt_tokens": 10, "completion_tokens": 10
+        }
+
+    monkeypatch.setattr(agent_brain, "_chat", fake_chat)
+    res = agent_brain.run_agent("what can you do?", channel="test_corr")
+    assert calls["n"] == 2
+    assert "desktop_list_app_commands" not in res["summary"]
+    assert "open apps" in res["summary"]
+
+
+def test_voice_mic_priority_and_speech_cleaning(monkeypatch):
+    import voice_service
+    cleaned = voice_service._clean_for_speech("<think>plan</think>**Done!** Check `status` [link](https://x.com).")
+    assert cleaned == "Done! Check status link."
+
+    class _FakeSD:
+        def query_hostapis(self):
+            return [{"name": "Windows WASAPI", "default_input_device": 0}]
+
+        def query_devices(self, idx=None):
+            devs = [
+                {"name": "Microphone Array (Intel DMIC)", "max_input_channels": 2,
+                 "hostapi": 0, "default_samplerate": 48000},
+                {"name": "Headset (Noise Buds VS102)", "max_input_channels": 1,
+                 "hostapi": 0, "default_samplerate": 16000},
+            ]
+            return devs[idx] if idx is not None else devs
+
+    monkeypatch.setitem(voice_service._mic_cfg, "device", "__unset__")
+    voice_service._resolve_mic(_FakeSD())
+    assert voice_service._mic_cfg["device"] == 1
+    monkeypatch.setitem(voice_service._mic_cfg, "device", "__unset__")
+
+
+def test_windows_layout_handles_no_active_window(monkeypatch):
+    from skills import windows
+    class _FakeGW:
+        def getActiveWindow(self):
+            return None
+        def getWindowsWithTitle(self, _):
+            return []
+    monkeypatch.setattr(windows, "_gw", lambda: _FakeGW())
+    out = windows._layout("coding")
+    assert "Applied 'coding' layout" in out
+

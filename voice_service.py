@@ -25,24 +25,45 @@ _mic_cfg = {"device": "__unset__", "native_sr": None, "api": "", "channels": 1,
             "best_ch": None}
 
 
+_EXTERNAL_MIC_KEYWORDS = (
+    "headset", "earbud", "buds", "bluetooth", "hands-free", "handsfree",
+    "airpods", "usb", "lavalier", "blue yeti", "rode", "fifine", "hyperx",
+)
+
+
 def _resolve_mic(sd):
-    """Pick the best capture endpoint once: prefer the WASAPI 'Microphone
-    Array' (modern float32 path). Falls back to the system default input."""
+    """Pick the best capture endpoint once: prefer connected external mics
+    (Bluetooth headset/earbuds/USB), then WASAPI 'Microphone Array', then
+    the system default input."""
     if _mic_cfg["device"] != "__unset__":
         return
     device, native_sr, channels, api = None, 48000, 1, "default"
     try:
         apis = sd.query_hostapis()
         wasapi = next((i for i, a in enumerate(apis) if "WASAPI" in a["name"]), None)
+        devices = list(sd.query_devices())
         best = None
-        for i, d in enumerate(sd.query_devices()):
+        # 1) External/headset/USB mic on WASAPI (highest SNR)
+        for i, d in enumerate(devices):
             if d.get("max_input_channels", 0) < 1:
                 continue
             if wasapi is not None and d["hostapi"] != wasapi:
                 continue
-            if "Microphone Array" in d["name"]:
+            low_name = d["name"].lower()
+            if any(k in low_name for k in _EXTERNAL_MIC_KEYWORDS):
                 best = (i, d)
                 break
+        # 2) Built-in WASAPI Microphone Array
+        if best is None:
+            for i, d in enumerate(devices):
+                if d.get("max_input_channels", 0) < 1:
+                    continue
+                if wasapi is not None and d["hostapi"] != wasapi:
+                    continue
+                if "Microphone Array" in d["name"]:
+                    best = (i, d)
+                    break
+        # 3) WASAPI default input
         if best is None and wasapi is not None:
             di = apis[wasapi].get("default_input_device")
             if di is not None and di >= 0:
@@ -51,7 +72,7 @@ def _resolve_mic(sd):
             device, d = best
             native_sr = int(d.get("default_samplerate") or 48000)
             channels = max(1, min(2, int(d.get("max_input_channels", 1))))
-            api = sd.query_hostapis(d["hostapi"])["name"]
+            api = apis[d["hostapi"]]["name"]
     except Exception:
         device, native_sr, channels, api = None, 48000, 1, "default"
     _mic_cfg.update(device=device, native_sr=native_sr, api=api,
@@ -266,17 +287,27 @@ def _speak_edge(text: str) -> bool:
             pass
 
 
+def _clean_for_speech(text: str) -> str:
+    """Strip markdown, code ticks, and <think> blocks so TTS sounds natural."""
+    import re
+    s = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"[`*_#>~]", "", s)
+    return " ".join(s.split())[:600]
+
+
 def speak(text: str):
     """Speak text aloud (non-blocking, queued, interruptible). Uses edge-tts
     when available, falls back to offline Windows SAPI (pyttsx3)."""
-    if not config.TTS_ENABLED or not text:
+    cleaned = _clean_for_speech(text)
+    if not config.TTS_ENABLED or not cleaned:
         return
 
     def _worker():
         with _tts_lock:
             _stop_speaking.clear()
             try:
-                if _speak_edge(text):
+                if _speak_edge(cleaned):
                     return
             except Exception:
                 pass
@@ -284,7 +315,7 @@ def speak(text: str):
                 import pyttsx3
                 eng = pyttsx3.init()
                 eng.setProperty("rate", 180)
-                eng.say(text[:600])
+                eng.say(cleaned)
                 eng.runAndWait()
             except Exception:
                 pass

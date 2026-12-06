@@ -28,7 +28,13 @@ def _focus(title: str) -> str:
 def _layout(name: str = "coding") -> str:
     """Simple window layouts: 'coding' = editor left, browser right."""
     gw = _gw()
-    screen_w, screen_h = gw.getActiveWindow().screenWidth, gw.getActiveWindow().screenHeight
+    active = gw.getActiveWindow()
+    if active is not None:
+        screen_w, screen_h = active.screenWidth, active.screenHeight
+    else:
+        import ctypes
+        screen_w = ctypes.windll.user32.GetSystemMetrics(0) or 1920
+        screen_h = ctypes.windll.user32.GetSystemMetrics(1) or 1080
     placed = []
     pairs = {"coding": [("Code", 0), ("chrome", 1), ("edge", 1)],
              "research": [("chrome", 0), ("edge", 0), ("Code", 1)]}
