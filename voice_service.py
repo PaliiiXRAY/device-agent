@@ -574,7 +574,7 @@ class VoiceLoop(threading.Thread):
                     # Only prompt if we're in conversation or it clearly addressed us.
                     # A stray "Aarvi" alone shouldn't always trigger "hmm?".
                     speak("Yes?")
-                    cmd = self._record_command(sd, np, samplerate)
+                    cmd = self._record_command(sd, np, samplerate, stream=stream if use_stream else None)
                 if not cmd:
                     continue
                 # stop phrases
@@ -786,14 +786,13 @@ class VoiceLoop(threading.Thread):
 
         th.Thread(target=_watch, daemon=True).start()
 
-    def _record_command(self, sd, np, samplerate) -> str:
-        import collections
+    def _record_command(self, sd, np, samplerate, stream=None) -> str:
         frame = int(samplerate * 0.5)
         silence_frames, max_frames = 3, 40
         quiet = 0
         buf = []
         for _ in range(max_frames):
-            chunk = _capture(sd, np, samplerate, frame)
+            chunk = stream.read(timeout=1.0) if stream is not None else _capture(sd, np, samplerate, frame)
             if chunk is None:
                 break
             buf.append(chunk)
@@ -806,7 +805,7 @@ class VoiceLoop(threading.Thread):
         audio = np.concatenate(buf).flatten() if buf else np.array([])
         if audio.size == 0:
             return ""
-        if self._snr_db(audio) < 5.5:
+        if self._snr_db(audio) < 5.5 or not self._has_speech(audio):
             return ""
         text, st = self._stt(audio)
         if st["no_speech"] > 0.55 or st["logprob"] < -1.05 or st["speech_s"] < 0.35:

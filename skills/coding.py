@@ -30,10 +30,22 @@ def _diff(repo: str = DEFAULT_REPO) -> str:
     return _git(["diff", "HEAD", "--stat"], repo)[:3000] or "(no changes)"
 
 
+_SAFE_TEST_RUNNERS = (
+    ["pytest"], ["python", "-m", "pytest"], ["python", "-m", "unittest"],
+    ["python3", "-m", "pytest"], ["python3", "-m", "unittest"],
+    ["npm", "test"], ["cargo", "test"], ["go", "test"], ["ctest"],
+)
+
+
 def _run_tests(repo: str = DEFAULT_REPO, cmd: str = "python -m pytest -x -q") -> str:
     import shlex
     import sys
+    if any(ch in cmd for ch in (";", "&&", "||", "|", "`", "$", ">", "<", "\n")):
+        return "Refused: shell metacharacters are not allowed in run_tests."
     parts = shlex.split(cmd)
+    if not any(parts[:len(pfx)] == pfx for pfx in _SAFE_TEST_RUNNERS):
+        return ("Refused: run_tests only allows pytest, unittest, npm test, "
+                "cargo test, go test, or ctest.")
     if parts and parts[0] in ("python", "python3"):
         parts[0] = sys.executable
     p = subprocess.run(parts, cwd=repo, capture_output=True, text=True,

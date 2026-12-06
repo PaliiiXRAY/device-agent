@@ -10,9 +10,30 @@ import skills
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
 
+def _validate_http_url(url: str, block_private: bool = False) -> str:
+    parsed = urllib.parse.urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Only valid http:// or https:// URLs are allowed.")
+    if block_private:
+        import ipaddress
+        import socket
+        host = parsed.hostname or ""
+        if host.lower() in ("localhost", "ip6-localhost"):
+            raise ValueError("Refused private/loopback URL.")
+        try:
+            for info in socket.getaddrinfo(host, None):
+                ip = ipaddress.ip_address(info[4][0].split("%")[0])
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                    raise ValueError(f"Refused non-public IP address ({ip}).")
+        except socket.gaierror:
+            pass
+    return url.strip()
+
+
 def _open(url: str) -> str:
-    webbrowser.open(url)
-    return f"Opened {url}"
+    clean_url = _validate_http_url(url, block_private=False)
+    webbrowser.open(clean_url)
+    return f"Opened {clean_url}"
 
 
 def _search(query: str) -> str:
@@ -32,14 +53,15 @@ def _weather(city: str = "") -> str:
 
 def _fetch(url: str, max_chars: int = 3000) -> str:
     import re
-    req = urllib.request.Request(url, headers=UA)
+    clean_url = _validate_http_url(url, block_private=True)
+    req = urllib.request.Request(clean_url, headers=UA)
     with urllib.request.urlopen(req, timeout=15) as r:
         html = r.read().decode("utf-8", errors="ignore")
     text = re.sub(r"<script.*?</script>|<style.*?</style>", " ", html, flags=re.S)
     text = re.sub(r"<[^>]+>", " ", text)
     clean = " ".join(text.split())[:max_chars]
     import guard
-    filtered, suspicious = guard.filter_untrusted(clean)
+    filtered, suspicious = guard.filter_untrusted(guard.redact(clean))
     return ("⚠ possible prompt-injection filtered\n" if suspicious else "") + filtered
 
 

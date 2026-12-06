@@ -133,13 +133,15 @@ def compile_cpp(code: str, workspace: str, std: str = "c++17") -> tuple[str | No
 
 def _run_once(exe: str, workspace: str, stdin_data: str,
               timeout_ms: int, memory_mb: int) -> dict:
-    """One isolated execution of a single test case."""
+    """One isolated execution of a single test case (secrets stripped from env)."""
     t0 = time.perf_counter()
     kill = threading.Event()
+    safe_env = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if "SYSTEMROOT" in os.environ else {}
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
         [os.path.abspath(exe)], cwd=workspace,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, shell=False)
+        text=True, shell=False, env=safe_env, creationflags=creation_flags)
     watchdog = threading.Thread(target=_memory_watchdog,
                                 args=(proc, memory_mb, kill), daemon=True)
     watchdog.start()

@@ -1,13 +1,15 @@
 """FastAPI server: brain API + dashboard + memory endpoints (Phases 1-5)."""
 
 import asyncio
+import hmac
 import json
 import os
 import threading
 import time
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from sse_starlette.sse import EventSourceResponse
@@ -20,6 +22,39 @@ import tools_schema
 
 app = FastAPI(title=f"{config.ASSISTANT_NAME.capitalize()} Control Center")
 tools_schema.load_all_skills()
+
+
+def _is_allowed_origin(origin: str | None) -> bool:
+    if not origin:
+        return True
+    host = (urlparse(origin).hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+def _token_ok(supplied: str | None) -> bool:
+    expected = config.API_TOKEN
+    if not expected:
+        return True
+    if not supplied:
+        return False
+    return hmac.compare_digest(supplied, expected)
+
+
+def _extract_token(request: Request) -> str | None:
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return request.headers.get("x-api-key") or request.query_params.get("token")
+
+
+@app.middleware("http")
+async def security_guard(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if origin and not _is_allowed_origin(origin):
+        return JSONResponse({"detail": "Forbidden origin"}, status_code=403)
+    if request.url.path != "/" and not _token_ok(_extract_token(request)):
+        return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+    return await call_next(request)
 
 # voice event buffer for the dashboard's live feed (SSE)
 _voice_events: list = []
@@ -320,7 +355,9 @@ class DsaRun(BaseModel):
 @app.post("/dsa/run")
 def dsa_run(r: DsaRun):
     import sandbox
-    return sandbox.run_tests(r.code, r.tests, timeout_ms=r.timeout_ms, trace=True)
+    bounded_timeout = max(100, min(15000, int(r.timeout_ms)))
+    bounded_tests = (r.tests or [])[:20]
+    return sandbox.run_tests(r.code, bounded_tests, timeout_ms=bounded_timeout, trace=True)
 
 
 # ---------- Phase 6: state / projects / benchmarks ----------
@@ -421,6 +458,14 @@ def run_agent_cmd(body: Command):
 
 @app.websocket("/agent/ws")
 async def agent_ws(ws: WebSocket):
+    origin = ws.headers.get("origin")
+    if origin and not _is_allowed_origin(origin):
+        await ws.close(code=1008)
+        return
+    token = ws.query_params.get("token") or ws.headers.get("x-api-key")
+    if not _token_ok(token):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     try:
         while True:

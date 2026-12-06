@@ -510,10 +510,18 @@ def to_openai_schema(tools_list: list[dict] | None = None) -> list:
 
 
 def execute_tool(name: str, args: dict, channel: str = "api") -> str:
-    """Dispatch with the permission gate. Returns JSON string (never raises)."""
+    """Dispatch with safety + permission gates. Returns JSON string (never raises)."""
     fn = _REGISTRY.get(name)
     if fn is None:
         return json.dumps({"error": f"Unknown tool: {name}"})
+    # Defense-in-depth: block destructive shell payloads even if generated
+    # mid-run by prompt injection or LLM hallucination.
+    if name in ("desktop_run_command", "mobile_shell") and not config_dangerous_ok():
+        import config
+        payload = str(args.get("cmd") or args.get("shell_cmd") or "").lower()
+        if any(p in payload for p in config.DANGEROUS_PATTERNS):
+            memory.log_activity("blocked_tool", f"{name}: {payload[:200]}")
+            return json.dumps({"error": "Blocked by dangerous-command safety gate."})
     risk = permissions.risk_of(name)
     try:
         if permissions.needs_approval(risk) and not config_dangerous_ok():

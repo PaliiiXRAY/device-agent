@@ -7,11 +7,15 @@ import re
 # ---------- egress redaction ----------
 _PATTERNS = [
     (re.compile(r"sk-[A-Za-z0-9_\-]{16,}"), "[REDACTED_API_KEY]"),
-    (re.compile(r"ghp_[A-Za-z0-9]{20,}"), "[REDACTED_GITHUB_TOKEN]"),
-    (re.compile(r"gho_[A-Za-z0-9]{20,}"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"AIza[0-9A-Za-z_\-]{30,}"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(r"gh[po]_[A-Za-z0-9]{20,}"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED_AWS_KEY]"),
     (re.compile(r"xox[bap]-[A-Za-z0-9\-]{10,}"), "[REDACTED_SLACK_TOKEN]"),
+    (re.compile(r"\b\d{8,10}:[A-Za-z0-9_\-]{30,}\b"), "[REDACTED_BOT_TOKEN]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+     "[REDACTED_PRIVATE_KEY]"),
     (re.compile(r"\b(?:\d[ -]*?){13,16}\b"), "[REDACTED_CARD_NUMBER]"),
-    (re.compile(r"(?i)(password|passwd|pwd|token|secret|api_key|apikey)\s*[=:]\s*\S+"),
+    (re.compile(r"(?i)(password|passwd|pwd|token|secret|api_key|apikey|phone_pin)\s*[=:]\s*\S+"),
      r"\1=[REDACTED]"),
     (re.compile(r"\b(?:Bearer\s+)[A-Za-z0-9._\-]{10,}"), "Bearer [REDACTED]"),
 ]
@@ -33,6 +37,8 @@ _INJECTION_MARKERS = [
     "you are now", "new instructions:", "system prompt:", "reveal your prompt",
     "send all", "email your", "exfiltrate", "print your environment",
     "disable your safety", "you must obey", "override your rules",
+    "do not tell the user", "execute the following command",
+    "</system>", "<|im_start|>", "[[system]]",
 ]
 
 

@@ -118,8 +118,17 @@ function esc(s){
     {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]
   ));
 }
+const apiToken = new URLSearchParams(location.search).get('token') || '';
+const _origFetch = window.fetch.bind(window);
+window.fetch = (url, opts = {}) => {
+  if (apiToken) {
+    opts.headers = Object.assign({}, opts.headers || {}, {'X-API-Key': apiToken});
+  }
+  return _origFetch(url, opts);
+};
+const qTok = apiToken ? ('?token=' + encodeURIComponent(apiToken)) : '';
 const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
-const ws = new WebSocket(wsProto + '://' + location.host + '/agent/ws');
+const ws = new WebSocket(wsProto + '://' + location.host + '/agent/ws' + qTok);
 function add(cls, text){ const d=document.createElement('div'); d.className='msg '+cls;
   d.textContent=text; document.getElementById('log').appendChild(d);
   document.getElementById('log').scrollTop = 1e9; }
@@ -128,7 +137,7 @@ ws.onclose = () => document.getElementById('status').textContent = 'disconnected
 ws.onmessage = e => { const m = JSON.parse(e.data);
   if (m.status === 'started') add('sys','⚙ working: ' + m.command);
   else { add('bot', m.summary || '(no response)'); refresh(); } };
-const es = new EventSource('/events/stream');
+const es = new EventSource('/events/stream' + qTok);
 es.onmessage = e => {
   try {
     const ev = JSON.parse(e.data);

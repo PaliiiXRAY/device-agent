@@ -43,19 +43,26 @@ def recall(query: str, k: int = 5) -> list[dict]:
     q_emb = _embed([query])
     q = q_emb[0] if q_emb else _keyword_embed(query)
 
-    def score(emb):
-        if not emb or len(emb) != len(q):
+    q_words = set(query.lower().split())
+
+    def score(fact):
+        emb = fact["embedding"]
+        if emb and len(emb) == len(q):
+            dot = sum(a * b for a, b in zip(q, emb))
+            nq = math.sqrt(sum(x * x for x in q)) or 1.0
+            nf = math.sqrt(sum(x * x for x in emb)) or 1.0
+            return dot / (nq * nf)
+        # Fallback when embedding dims differ (e.g. cloud 1536-dim vs offline 64-dim)
+        if not q_words:
             return 0.0
-        dot = sum(a * b for a, b in zip(q, emb))
-        nq = math.sqrt(sum(x * x for x in q)) or 1.0
-        nf = math.sqrt(sum(x * x for x in emb)) or 1.0
-        return dot / (nq * nf)
+        f_words = set(fact["content"].lower().split())
+        return len(q_words & f_words) / math.sqrt(len(q_words) * max(1, len(f_words)))
 
     for f in facts:
         if f["embedding"] is None:          # backfill older facts lazily
             f["embedding"] = _keyword_embed(f["content"])
             memory.set_fact_embedding(f["id"], f["embedding"])
-        f["_score"] = score(f["embedding"])
+        f["_score"] = score(f)
     facts.sort(key=lambda f: f["_score"], reverse=True)
     return [{"content": f["content"], "ts": f["ts"], "tags": f["tags"],
              "score": round(f["_score"], 3)} for f in facts[:k]]

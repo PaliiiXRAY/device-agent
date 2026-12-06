@@ -139,11 +139,17 @@ def read_screen_text() -> str:
     """All visible text on the phone screen, from the UI tree (no OCR needed)."""
     path = ui_dump()
     texts = [a["text"] for a in _nodes(path) if a.get("text", "").strip()]
-    return "\n".join(texts[:60]) or "(no text on screen)"
+    raw = "\n".join(texts[:60]) or "(no text on screen)"
+    import guard
+    clean, suspicious = guard.filter_untrusted(guard.redact(raw))
+    return ("⚠ possible prompt-injection filtered\n" if suspicious else "") + clean
 
 
 def read_notifications() -> str:
-    return _adb("shell", "dumpsys", "notification", "--noredact", timeout=20)[:4000]
+    raw = _adb("shell", "dumpsys", "notification", "--noredact", timeout=20)[:4000]
+    import guard
+    clean, suspicious = guard.filter_untrusted(guard.redact(raw))
+    return ("⚠ possible prompt-injection filtered\n" if suspicious else "") + clean
 
 
 def send_shell(shell_cmd: str) -> str:

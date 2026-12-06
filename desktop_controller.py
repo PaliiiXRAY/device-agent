@@ -21,15 +21,24 @@ def run_terminal_command(cmd: str) -> str:
     return (p.stdout + p.stderr).strip()[:4000] or "(no output)"
 
 
+_BLOCKED_APP_EXTS = (".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta")
+
+
 def open_application(app_name: str) -> str:
-    path = shutil.which(app_name)
+    app = (app_name or "").strip()
+    if not app:
+        raise ValueError("Empty application name.")
+    if not config.ALLOW_DANGEROUS:
+        if app.startswith("\\\\") or app.lower().endswith(_BLOCKED_APP_EXTS):
+            raise ValueError(f"Blocked potentially unsafe launch target: {app}")
+    path = shutil.which(app)
     if path:
         subprocess.Popen([path])
-        return f"Launched {app_name}."
+        return f"Launched {app}."
     if platform.system() == "Windows":
-        os.startfile(app_name)
-        return f"Requested OS to open {app_name}."
-    raise FileNotFoundError(f"Cannot find application: {app_name}")
+        os.startfile(app)
+        return f"Requested OS to open {app}."
+    raise FileNotFoundError(f"Cannot find application: {app}")
 
 
 def press_hotkey(keys: str) -> str:

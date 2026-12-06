@@ -37,6 +37,9 @@ PERMISSION_MODE = os.getenv("PERMISSION_MODE", "auto")
 DANGEROUS_PATTERNS = [
     "format ", "del /s", "rd /s", "remove-item -recurse", "rm -rf",
     "shutdown", "restart-computer", "diskpart", "cipher /w", "reg delete",
+    "bcdedit", "vssadmin delete", "invoke-expression", "downloadstring",
+    "-encodedcommand", " -enc ", "schtasks /create", "net user ",
+    "mkfs", ":(){",
 ]
 
 # --- Storage ---
@@ -44,5 +47,6 @@ DATA_DIR = os.getenv("DATA_DIR", os.path.join(os.path.dirname(__file__), "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 DB_PATH = os.path.join(DATA_DIR, "jarvis.db")
 
-SERVER_HOST = os.getenv("SERVER_HOST", "0.0.0.0")
+SERVER_HOST = os.getenv("SERVER_HOST", "127.0.0.1")
 SERVER_PORT = int(os.getenv("SERVER_PORT", "8000"))
+API_TOKEN = os.getenv("JARVIS_API_TOKEN", "").strip()

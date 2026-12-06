@@ -104,6 +104,28 @@ def _primary_client():
     return OpenAI(api_key=config.OPENAI_API_KEY or "ollama", base_url=base_url)
 
 
+def _msg_to_dict(msg) -> dict:
+    """Convert an OpenAI SDK ChatCompletionMessage (or dict) into a clean JSON-safe dict."""
+    if isinstance(msg, dict):
+        return msg
+    out: dict = {"role": getattr(msg, "role", "assistant"), "content": getattr(msg, "content", None)}
+    tcs = getattr(msg, "tool_calls", None)
+    if tcs:
+        out["tool_calls"] = [
+            {
+                "id": c.id,
+                "type": "function",
+                "function": {
+                    "name": c.function.name,
+                    "arguments": c.function.arguments if isinstance(c.function.arguments, str)
+                    else json.dumps(c.function.arguments or {}),
+                },
+            }
+            for c in tcs
+        ]
+    return out
+
+
 def _chat(client, model, messages, tools=None):
     """chat.completions wrapper with automatic Ollama fallback. Returns
     (message, backend_name, usage). Raises only if both backends fail."""
@@ -383,7 +405,7 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                                         messages, tools=scoped_tools)
             tokens["prompt_tokens"] += usage["prompt_tokens"]
             tokens["completion_tokens"] += usage["completion_tokens"]
-            messages.append(msg)
+            messages.append(_msg_to_dict(msg))
 
             if not msg.tool_calls:
                 # small models sometimes write a tool call as plain JSON text;
@@ -491,7 +513,10 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                 memory.log_activity("tool",
                                     f"[{channel}|{backend}] {call.function.name} {args} -> "
                                     + __import__("guard").redact(result[:300]))
-                memory.log_session_event(sess_id, f"{call.function.name} {args} -> {result[:150]}")
+                memory.log_session_event(
+                    sess_id,
+                    f"{call.function.name} {args} -> " + __import__("guard").redact(result[:150]),
+                )
 
                 # ---- recovery loop: diagnose & retry failed tools differently ----
                 res_json = json.loads(result)

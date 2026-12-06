@@ -23,7 +23,12 @@ MAX_STEPS = 25
 
 
 def _path(name: str) -> str:
-    safe = re.sub(r"[^a-zA-Z0-9_\-]", "_", name)
+    clean = (name or "").strip()
+    if not clean or clean in (".", ".."):
+        raise ValueError("Macro name cannot be empty.")
+    safe = re.sub(r"[^a-zA-Z0-9_\-]", "_", clean).strip("_")
+    if not safe:
+        raise ValueError("Macro name must contain alphanumeric characters.")
     return os.path.join(MACRO_DIR, f"{safe}.json")
 
 

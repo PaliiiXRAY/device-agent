@@ -25,7 +25,9 @@ async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
 
 
 def _authorized(update: Update) -> bool:
-    return not config.TG_ALLOWED_USERS or update.effective_user.id in config.TG_ALLOWED_USERS
+    if __import__("os").getenv("TG_ALLOW_ALL", "0") == "1":
+        return True
+    return bool(config.TG_ALLOWED_USERS) and update.effective_user.id in config.TG_ALLOWED_USERS
 
 
 async def handle_command(update: Update, _: ContextTypes.DEFAULT_TYPE):

@@ -45,10 +45,15 @@ def _ensure():
 
 
 def _open_url(url: str) -> str:
+    from urllib.parse import urlparse
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return "Refused URL: only http:// and https:// URLs are allowed."
+
     def _do():
         p = _ensure()
-        p.goto(url, wait_until="domcontentloaded", timeout=30000)
-        return f"Opened {url} — title: {p.title()}"
+        p.goto(url.strip(), wait_until="domcontentloaded", timeout=30000)
+        return f"Opened {url.strip()} — title: {p.title()}"
     return _run_on_pw_thread(_do)
 
 
@@ -91,7 +96,10 @@ def _scrape(max_chars: int = 4000) -> str:
     def _do():
         p = _ensure()
         return (p.title() + "\n") + p.inner_text("body")[:max_chars]
-    return _run_on_pw_thread(_do)
+    raw = _run_on_pw_thread(_do)
+    import guard
+    clean, suspicious = guard.filter_untrusted(guard.redact(raw))
+    return ("⚠ possible prompt-injection filtered\n" if suspicious else "") + clean
 
 
 def _screenshot() -> str:

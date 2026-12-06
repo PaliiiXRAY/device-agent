@@ -96,7 +96,6 @@ def needs_approval(risk: str) -> bool:
         threshold = max(threshold, _RISK_ORDER["high"])
     return _RISK_ORDER.get(risk, 2) >= threshold
 
-_approval_lock = threading.Event()
 _APPROVAL_TIMEOUT = int(config.__dict__.get("APPROVAL_TIMEOUT", 120))
 
 
