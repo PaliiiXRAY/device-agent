@@ -35,6 +35,9 @@ RISK_LEVELS: dict[str, str] = {
     "desktop_screenshot": "read",
     "desktop_stats": "read",
     "desktop_notify": "low",
+    "desktop_list_ui": "read",
+    "desktop_click_by_name": "medium",
+    "desktop_volume": "low",
     # memory / life tracking
     "memory_add_task": "low",
     "memory_complete_task": "low",
@@ -131,3 +134,17 @@ def request_approval(tool: str, args: dict, channel: str,
         time.sleep(1)
     memory.resolve_approval(aid, "timeout")
     return False, "Approval timed out — request denied."
+
+
+def resolve_latest_pending(decision: str) -> tuple[bool, str]:
+    """Resolve the newest pending approval (used by voice/chat quick replies)."""
+    if decision not in ("approved", "denied"):
+        return False, "Decision must be 'approved' or 'denied'."
+    pending = memory.pending_approvals()
+    if not pending:
+        return False, "No pending approval requests."
+    latest = pending[-1]
+    ok = memory.resolve_approval(latest["id"], decision)
+    if ok:
+        return True, f"Request #{latest['id']} ({latest['tool']}) {decision}."
+    return False, f"Could not resolve request #{latest['id']}."

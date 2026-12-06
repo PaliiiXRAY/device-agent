@@ -70,16 +70,20 @@ class Scheduler(threading.Thread):
             return
         now = datetime.now()
         today = now.strftime("%Y-%m-%d")
-        if now.hour >= self.briefing_hour and self._last_briefing_date != today:
+        last = self._last_briefing_date or memory.get_pref("last_briefing_date")
+        if self.briefing_hour <= now.hour < self.briefing_hour + 3 and last != today:
             self._last_briefing_date = today
+            memory.set_pref("last_briefing_date", today)
             brief = memory.daily_briefing()
             _deliver(brief, False)
 
     def _maybe_evening(self):
         now = datetime.now()
         today = now.strftime("%Y-%m-%d")
-        if now.hour >= self.evening_hour and self._last_evening_date != today:
+        last = self._last_evening_date or memory.get_pref("last_evening_date")
+        if now.hour >= self.evening_hour and last != today:
             self._last_evening_date = today
+            memory.set_pref("last_evening_date", today)
             done = memory.list_tasks("done")
             acts = [a for a in memory.recent_activity(60) if a["kind"] == "command"]
             goals = memory.list_goals("active")

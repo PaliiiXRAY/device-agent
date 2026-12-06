@@ -49,25 +49,27 @@ http://localhost:8000, and the Telegram bot (if configured).
 |---|---|
 | `runner.py` | Launches everything in one process |
 | `config.py` | Central settings (reads `.env`) |
-| `agent_brain.py` | Plan→execute→verify loop with **recovery/replan on tool failure**, model routing (fast model for short commands & planning), Ollama fallback |
-| `context_engine.py` | Situational awareness block (user state, active app, session, goals, upcoming) injected into every command — makes "open it" and "continue yesterday" work |
-| `vault.py` | Encrypted secrets (Fernet). `python vault.py set github` then `vault.require("github")` from skills — keys never live in code or logs |
-| `guard.py` | Egress redaction (API keys/tokens/cards stripped from logs & context) + prompt-injection filter on untrusted web/notification text |
-| `macros.py` | Macro synthesis: compiles successful tool traces into deterministic zero-token scripts; broken macros are healed by re-planning |
+| `agent_brain.py` | Fast-path deterministic intents + scoped-tool execution + recovery/replan + Ollama fallback |
+| `tools_schema.py` | Intent-scoped OpenAI tool registry (keeps core ~15 tools per turn; loads DSA / mobile / coding / UI / web on demand) |
+| `desktop_controller.py` | Windows UI Automation (`pywinauto`), volume (`pycaw`), shell, apps, hotkeys, screenshots |
+| `context_engine.py` | Situational awareness block (user state, active app, session, goals, upcoming) injected into every command |
+| `vault.py` | Encrypted secrets (Fernet). `python vault.py set github` then `vault.require("github")` from skills |
+| `guard.py` | Egress redaction + prompt-injection filter on untrusted web/notification text |
+| `macros.py` | Macro synthesis: compiles successful tool traces into deterministic zero-token scripts |
 | `background_worker.py` | Non-blocking sub-agent tasks — long jobs run async with toast/voice completion |
-| `sleep_cycle.py` | Nightly 04:00 consolidation: distill the day's trace into episodic summaries, extract facts, analyze failures, prune temps & old logs |
-| `screen_history.py` | Pixel-hash screen diffing + local OCR index (opt-in, `SCREEN_HISTORY=1`) — searchable "what was on my screen" with zero API cost |
-| `proactive.py` | Scored suggestions (importance/urgency/intrusiveness) — interrupts only above a mode-dependent bar |
-| `skills/coding.py` | Git status/diff/log, `git_checkpoint`, run tests, `checkpoint_and_test` — safe entry point for autonomous code changes |
-| `permissions.py` | Risk tiers + approval queue; **modes change the approval threshold** (meeting gates `medium`, emergency allows all but `critical`) |
-| `memory.py` | SQLite: messages, tasks, reminders, notes, facts, **sessions + timelines**, **goals w/ subgoal progress**, habits, approvals, rules, activity |
-| `event_bus.py` | Condition-based rules on live state (phone battery, ADB, CPU, downloads) — wakes the LLM only when something matters |
+| `sleep_cycle.py` | Nightly 04:00 consolidation: episodic summaries, fact extraction, failure review, temp pruning |
+| `screen_history.py` | Pixel-hash screen diffing + local OCR index (opt-in, `SCREEN_HISTORY=1`) |
+| `proactive.py` | Scored suggestions (importance/urgency/intrusiveness) — mode-aware |
+| `dsa.py` + `dsa_session.py` + `sandbox.py` | Unified C++ DSA tutor (state machine, isolated g++ sandbox, execution tracer, viva dossier) |
+| `skills/coding.py` | Git status/diff/log, `git_checkpoint`, run tests, `checkpoint_and_test` |
+| `permissions.py` | Risk tiers + approval queue (supports dashboard, Telegram, and non-blocking voice `"approve"`/`"deny"`) |
+| `memory.py` | Thread-local WAL-mode SQLite persistence (`jarvis.db`) |
+| `event_bus.py` | Condition-based rules on live state (phone battery, ADB, CPU, downloads, DSA reviews) |
 | `system_watcher.py` | Clipboard daemon, idle tracker, foreground window, Downloads watcher |
-| `scheduler_service.py` | Timed reminders, `run:` automations, morning briefing |
-| `voice_service.py` | Wake word → faster-whisper STT → brain → edge-tts reply; conversation mode (no wake word for follow-ups), barge-in interrupts speech, Ctrl+Shift+Q kill switch |
-| `hud_overlay.py` | Transparent always-on-top widget showing planning/tools/results live |
-| `skills/` | Drop-in plugins: `browser.py` (Playwright DOM automation), `web.py`, `windows.py`, `clipboard.py` |
-| `server.py` + `dashboard.html` | API + control center (chat, approvals, tasks, reminders, events, phone, activity) |
+| `scheduler_service.py` | Timed reminders, `run:` automations, persistent morning/evening briefings |
+| `voice_service.py` | Non-blocking `sounddevice` ring buffer → Silero VAD → `faster-whisper` STT → worker-dispatched brain → `edge-tts`/SAPI reply + barge-in + Ctrl+Shift+Q |
+| `hud_overlay.py` | Transparent always-on-top widget showing heard/asked/says/tools live |
+| `server.py` + `dashboard.html` | FastAPI control center (`/health`, `/agent`, `/agent/ws`, `/events/stream`, `/goals`, `/macros`, `/dsa/*`, `/permissions/*`) |
 | `bot_service.py` | Telegram remote trigger |
 
 ### Skill plugins

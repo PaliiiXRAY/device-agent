@@ -19,9 +19,11 @@ import mobile_controller
 import tools_schema
 
 app = FastAPI(title=f"{config.ASSISTANT_NAME.capitalize()} Control Center")
+tools_schema.load_all_skills()
 
 # voice event buffer for the dashboard's live feed (SSE)
 _voice_events: list = []
+_voice_seq: int = 0
 _voice_lock = threading.Lock()
 
 
@@ -103,6 +105,73 @@ def decide(approval_id: int, decision: str):
     if decision not in ("approved", "denied"):
         return {"ok": False, "error": "decision must be approved|denied"}
     return {"ok": memory.resolve_approval(approval_id, decision)}
+
+
+@app.post("/permissions/latest/{decision}")
+def decide_latest(decision: str):
+    import permissions
+    ok, msg = permissions.resolve_latest_pending(decision)
+    return {"ok": ok, "message": msg}
+
+
+@app.get("/health")
+def health():
+    import os
+    import urllib.request
+    import modes
+    wal = None
+    try:
+        wal = memory._db().execute("PRAGMA journal_mode").fetchone()[0]
+    except Exception:
+        pass
+    ollama_ok, ollama_models = False, []
+    try:
+        with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=1.5) as r:
+            data = json.loads(r.read())
+            ollama_ok = True
+            ollama_models = [m.get("name") for m in data.get("models", []) if m.get("name")]
+    except Exception:
+        pass
+    return {
+        "status": "ok",
+        "assistant": config.ASSISTANT_NAME,
+        "provider": config.LLM_PROVIDER,
+        "model": config.LLM_MODEL,
+        "base_url": os.getenv("OPENAI_BASE_URL", ""),
+        "ollama_online": ollama_ok,
+        "ollama_models": ollama_models,
+        "sqlite_journal_mode": wal,
+        "mode": modes.current_mode(),
+        "tools_registered": len(tools_schema.TOOLS),
+        "pending_approvals": len(memory.pending_approvals()),
+        "phone": mobile_controller.get_state(),
+    }
+
+
+@app.get("/goals")
+def list_goals(status: str = "active"):
+    return memory.list_goals(status)
+
+
+@app.get("/macros")
+def list_macros():
+    import macros
+    return {"macros": macros.list_macros()}
+
+
+@app.post("/macros/{name}/run")
+def run_macro_endpoint(name: str):
+    import macros
+    return {"result": macros.run_macro(name)}
+
+
+@app.get("/vault/names")
+def vault_names():
+    try:
+        import vault
+        return {"ok": True, "secrets": vault.list_names()}
+    except Exception as e:
+        return {"ok": False, "secrets": [], "error": str(e)}
 
 
 # ---------- modes ----------
@@ -288,10 +357,16 @@ def bench_run(b: BenchRun):
 
 # ---------- voice events ----------
 def _voice_hook(ev_json: str):
+    global _voice_seq
     try:
         data = json.loads(ev_json) if isinstance(ev_json, str) else ev_json
         with _voice_lock:
-            _voice_events.append({"data": json.dumps(data), "ts": time.time()})
+            _voice_seq += 1
+            _voice_events.append({
+                "seq": _voice_seq,
+                "data": json.dumps(data),
+                "ts": time.time(),
+            })
             if len(_voice_events) > 50:
                 _voice_events.pop(0)
     except Exception:
@@ -303,13 +378,17 @@ agent_brain.set_speak_hook("hud", _voice_hook)
 @app.get("/events/stream")
 async def events_stream():
     async def gen():
-        last = 0
+        last_seq = 0
         while True:
+            batch = []
             with _voice_lock:
-                for i in range(last, len(_voice_events)):
-                    yield {"event": "message", "data": _voice_events[i]["data"]}
-                last = len(_voice_events)
-            await asyncio.sleep(0.3)
+                for ev in _voice_events:
+                    if ev["seq"] > last_seq:
+                        batch.append(ev["data"])
+                        last_seq = ev["seq"]
+            for item in batch:
+                yield {"event": "message", "data": item}
+            await asyncio.sleep(0.25)
     return EventSourceResponse(gen())
 
 

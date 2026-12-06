@@ -371,9 +371,11 @@ def bench_macro(n_replays: int = 12) -> Domain:
 # ---------------------------------------------------------------- runner
 def cleanup():
     """Remove benchmark rows so the run leaves no residue."""
-    cutoff = "2000-01-01"
-    memory.prune_activity("9999-12-31")
     with memory._lock:
+        memory._db().execute(
+            "DELETE FROM activity WHERE detail LIKE '%bench task %' "
+            "OR detail LIKE '%bench-macro%'"
+        )
         memory._db().execute("DELETE FROM tasks WHERE title LIKE 'bench task %'")
         memory._db().execute("DELETE FROM facts WHERE tags='bench'")
         memory._db().commit()

@@ -1,10 +1,13 @@
 """Desktop automation node for Windows: shell, apps, hotkeys, screen vision."""
 
+import os
 import platform
 import shutil
 import subprocess
 
 import pyautogui
+
+import config
 
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.3
@@ -24,7 +27,7 @@ def open_application(app_name: str) -> str:
         subprocess.Popen([path])
         return f"Launched {app_name}."
     if platform.system() == "Windows":
-        subprocess.Popen(["cmd", "/c", "start", "", app_name], shell=True)
+        os.startfile(app_name)
         return f"Requested OS to open {app_name}."
     raise FileNotFoundError(f"Cannot find application: {app_name}")
 
@@ -40,7 +43,12 @@ def press_hotkey(keys: str) -> str:
 
 
 def type_on_desktop(text: str) -> str:
-    pyautogui.typewrite(text, interval=0.02)
+    if text.isascii():
+        pyautogui.typewrite(text, interval=0.02)
+    else:
+        import pyperclip
+        pyperclip.copy(text)
+        pyautogui.hotkey("ctrl", "v")
     return f"Typed {len(text)} chars on desktop."
 
 
@@ -50,8 +58,9 @@ def click_screen(x: int, y: int) -> str:
 
 
 def take_screenshot() -> str:
-    path = pyautogui.screenshot("desktop_screen.png")
-    return str(path)
+    out = os.path.join(config.DATA_DIR, "desktop_screen.png")
+    pyautogui.screenshot(out)
+    return out
 
 
 def get_system_stats() -> str:
@@ -61,3 +70,108 @@ def get_system_stats() -> str:
         if platform.system() == "Windows"
         else "uptime && free -m"
     )
+
+
+def _uia_window(window_title: str = ""):
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        from pywinauto import Desktop
+    desk = Desktop(backend="uia")
+    wins = desk.windows()
+    if window_title:
+        low = window_title.lower()
+        for w in wins:
+            if low in (w.window_text() or "").lower():
+                return w
+    try:
+        import win32gui
+        hwnd = win32gui.GetForegroundWindow()
+        if hwnd:
+            return desk.window(handle=hwnd)
+    except Exception:
+        pass
+    if wins:
+        return wins[0]
+    raise RuntimeError("No accessible desktop window found")
+
+
+def list_ui_elements(window_title: str = "", limit: int = 40) -> str:
+    """Inspect interactive UI elements (buttons, inputs, tabs, menu items)
+    of the active or named Windows app via UI Automation (no pixel guessing)."""
+    if platform.system() != "Windows":
+        return "UI Automation is only supported on Windows."
+    try:
+        win = _uia_window(window_title)
+        title = win.window_text() or "(untitled)"
+        items = []
+        wanted = {"Button", "Edit", "MenuItem", "TabItem", "CheckBox",
+                  "ComboBox", "Hyperlink", "ListItem"}
+        for ctrl in win.descendants():
+            info = ctrl.element_info
+            ctype = getattr(info, "control_type", "") or ""
+            name = (getattr(info, "name", "") or "").strip()
+            if not name or (wanted and ctype not in wanted):
+                continue
+            try:
+                rect = info.rectangle
+                cx, cy = (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
+                items.append(f"[{ctype}] {name[:60]} @ ({cx},{cy})")
+            except Exception:
+                items.append(f"[{ctype}] {name[:60]}")
+            if len(items) >= limit:
+                break
+        return f"Window: {title}\n" + ("\n".join(items) or "(no labeled UIA controls found)")
+    except Exception as e:
+        return f"UIA inspection failed: {type(e).__name__}: {e}"
+
+
+def click_ui_element(name: str, window_title: str = "") -> str:
+    """Find a visible UI element by name via Windows UI Automation and click/invoke it."""
+    if platform.system() != "Windows":
+        return "UI Automation is only supported on Windows."
+    try:
+        win = _uia_window(window_title)
+        low = name.strip().lower()
+        for ctrl in win.descendants():
+            info = ctrl.element_info
+            cname = (getattr(info, "name", "") or "").strip()
+            if cname and low in cname.lower():
+                try:
+                    ctrl.invoke()
+                    return f"Invoked UI element '{cname}'."
+                except Exception:
+                    rect = info.rectangle
+                    cx, cy = (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
+                    pyautogui.click(cx, cy)
+                    return f"Clicked UI element '{cname}' at ({cx}, {cy})."
+        return f"No UI element matching '{name}' found in '{win.window_text()}'."
+    except Exception as e:
+        return f"UIA click failed: {type(e).__name__}: {e}"
+
+
+def set_volume(level: int | None = None, mute: bool | None = None) -> str:
+    """Get or set Windows master speaker volume (0-100) and mute state via pycaw."""
+    if platform.system() != "Windows":
+        return "Volume control is only supported on Windows."
+    try:
+        from pycaw.pycaw import AudioUtilities
+
+        speakers = AudioUtilities.GetSpeakers()
+        vol = getattr(speakers, "EndpointVolume", None)
+        if vol is None:
+            from comtypes import CLSCTX_ALL
+            from ctypes import cast, POINTER
+            from pycaw.pycaw import IAudioEndpointVolume
+            interface = speakers.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            vol = cast(interface, POINTER(IAudioEndpointVolume))
+        if level is not None:
+            pct = max(0, min(100, int(level)))
+            vol.SetMasterVolumeLevelScalar(pct / 100.0, None)
+        if mute is not None:
+            vol.SetMute(1 if mute else 0, None)
+        cur_pct = round(vol.GetMasterVolumeLevelScalar() * 100)
+        is_muted = bool(vol.GetMute())
+        return f"Volume: {cur_pct}% ({'muted' if is_muted else 'unmuted'})."
+    except Exception as e:
+        return f"Volume control error: {type(e).__name__}: {e}"

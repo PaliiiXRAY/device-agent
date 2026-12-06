@@ -3,13 +3,21 @@ screen coordinates. Runs a persistent, authenticated browser profile
 (YouTube logins etc. survive restarts). All tools degrade to an error string
 if Playwright/Chromium isn't installed (`pip install playwright && playwright install chromium`)."""
 
+from concurrent.futures import ThreadPoolExecutor
+import os
+
+import config
 import skills
 
-_pw = None          # playwright instance
+_pw = None          # playwright instance (lives strictly on _executor's thread)
 _ctx = None         # persistent context
 _page = None
 _error = None
-_lock = __import__("threading").Lock()
+_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="playwright")
+
+
+def _run_on_pw_thread(fn, *args, **kwargs):
+    return _executor.submit(fn, *args, **kwargs).result()
 
 
 def _ensure():
@@ -26,10 +34,9 @@ def _ensure():
         raise RuntimeError(_error)
     try:
         _pw = sync_playwright().start()
-        profile = __import__("os").path.join(
-            __import__("config").DATA_DIR, "browser-profile")
+        profile = os.path.join(config.DATA_DIR, "browser-profile")
         _ctx = _pw.chromium.launch_persistent_context(
-            profile, headless=__import__("os").getenv("BROWSER_HEADLESS", "0") != "1")
+            profile, headless=os.getenv("BROWSER_HEADLESS", "0") == "1")
         _page = _ctx.pages[0] if _ctx.pages else _ctx.new_page()
         return _page
     except Exception as e:
@@ -38,14 +45,15 @@ def _ensure():
 
 
 def _open_url(url: str) -> str:
-    with _lock:
+    def _do():
         p = _ensure()
         p.goto(url, wait_until="domcontentloaded", timeout=30000)
         return f"Opened {url} — title: {p.title()}"
+    return _run_on_pw_thread(_do)
 
 
 def _click(text: str) -> str:
-    with _lock:
+    def _do():
         p = _ensure()
         try:
             el = p.get_by_text(text, exact=False).first
@@ -53,20 +61,22 @@ def _click(text: str) -> str:
             return f"Clicked element containing '{text}'."
         except Exception as e:
             return f"Click failed for '{text}': {type(e).__name__}"
+    return _run_on_pw_thread(_do)
 
 
 def _click_selector(selector: str) -> str:
-    with _lock:
+    def _do():
         p = _ensure()
         try:
             p.locator(selector).first.click(timeout=8000)
             return f"Clicked selector {selector}."
         except Exception as e:
             return f"Click failed for {selector}: {type(e).__name__}"
+    return _run_on_pw_thread(_do)
 
 
 def _fill(selector: str, value: str) -> str:
-    with _lock:
+    def _do():
         p = _ensure()
         try:
             f = p.locator(selector).first
@@ -74,20 +84,23 @@ def _fill(selector: str, value: str) -> str:
             return f"Filled {selector}."
         except Exception as e:
             return f"Fill failed for {selector}: {type(e).__name__}"
+    return _run_on_pw_thread(_do)
 
 
 def _scrape(max_chars: int = 4000) -> str:
-    with _lock:
+    def _do():
         p = _ensure()
         return (p.title() + "\n") + p.inner_text("body")[:max_chars]
+    return _run_on_pw_thread(_do)
 
 
 def _screenshot() -> str:
-    with _lock:
+    def _do():
         p = _ensure()
-        out = __import__("os").path.join(__import__("config").DATA_DIR, "browser.png")
+        out = os.path.join(config.DATA_DIR, "browser.png")
         p.screenshot(path=out)
         return out
+    return _run_on_pw_thread(_do)
 
 
 skills.register("browser_open", "Open a URL in the agent's own Chromium session "

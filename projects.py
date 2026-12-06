@@ -22,28 +22,25 @@ from datetime import datetime
 import config
 import memory
 
-_conn = None
-_lock = threading.Lock()
+_lock = threading.RLock()
 _MAX_DEPTH = 2          # directory levels below a root
 _MAX_FILE_READ = 40000  # bytes when sniffing languages
 _SCAN_TIMEOUT_S = 120
 TEST_MARKERS = ["pytest.ini", "tests", "test", "__tests__"]
 
 
-def _db() -> sqlite3.Connection:
-    global _conn
-    if _conn is None:
-        _conn = sqlite3.connect(config.DB_PATH, check_same_thread=False)
-        _conn.row_factory = sqlite3.Row
-        _conn.executescript("""
+def _init_schema(conn: sqlite3.Connection):
+    conn.executescript("""
         CREATE TABLE IF NOT EXISTS projects(
             path TEXT PRIMARY KEY, name TEXT, languages TEXT,
             branch TEXT, dirty INTEGER, last_commit TEXT, last_commit_ts TEXT,
             last_activity TEXT, has_tests INTEGER, todos INTEGER,
             indexed_at TEXT);
-        """)
-        _conn.commit()
-    return _conn
+    """)
+
+
+def _db() -> sqlite3.Connection:
+    return memory.get_thread_conn("projects", _init_schema)
 
 
 def _now() -> str:
@@ -168,7 +165,7 @@ def _index_repo(path: str) -> dict | None:
             "dirty=?, last_commit=?, last_commit_ts=?, last_activity=?, "
             "has_tests=?, todos=?, indexed_at=?",
             vals + vals[1:])
-        _conn.commit()
+        _db().commit()
     return row
 
 

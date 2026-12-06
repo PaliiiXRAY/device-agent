@@ -19,10 +19,10 @@ import threading
 
 import config
 import dsa
+import memory
 import sandbox
 
-_conn = None
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 STAGES = ["pick", "recognize", "understand", "scaffold", "code", "review",
           "viva", "done"]
@@ -39,12 +39,8 @@ HELP_STAGE = {
 }
 
 
-def _db() -> sqlite3.Connection:
-    global _conn
-    if _conn is None:
-        _conn = sqlite3.connect(config.DB_PATH, check_same_thread=False)
-        _conn.row_factory = sqlite3.Row
-        _conn.executescript("""
+def _init_schema(conn: sqlite3.Connection):
+    conn.executescript("""
         CREATE TABLE IF NOT EXISTS dsa_sessions(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts TEXT, mode TEXT DEFAULT 'assisted',
@@ -56,9 +52,11 @@ def _db() -> sqlite3.Connection:
             title TEXT UNIQUE, concept TEXT, difficulty TEXT DEFAULT 'medium',
             statement TEXT, aim TEXT, signature TEXT, skeleton TEXT,
             tests TEXT, hints TEXT, viva_questions TEXT);
-        """)
-        _conn.commit()
-    return _conn
+    """)
+
+
+def _db() -> sqlite3.Connection:
+    return memory.get_thread_conn("dsa_session", _init_schema)
 
 
 def _now() -> str:
@@ -179,7 +177,7 @@ int main(){ int n; if(!(cin>>n)) return 0; cout<<ways(n)<<endl; }""",
                  json.dumps(p["tests"]), json.dumps(p["hints"]),
                  json.dumps(p["viva"])))
             added += cur.rowcount
-        _conn.commit()
+        _db().commit()
     return added
 
 
@@ -198,7 +196,7 @@ def add_bank_problem(title, concept, difficulty, statement, aim, signature,
             "ON CONFLICT(title) DO UPDATE SET statement=excluded.statement",
             (title, concept, difficulty, statement, aim, signature, skeleton,
              json.dumps(tests), json.dumps(hints), json.dumps(viva_questions)))
-        _conn.commit()
+        _db().commit()
     return f"Problem '{title}' added to the bank."
 
 

@@ -52,6 +52,14 @@ TOOLS: list[dict] = [
      "params": {}},
     {"name": "desktop_notify", "description": "Show a Windows toast notification on the desktop.",
      "params": {"title": {"type": "string"}, "message": {"type": "string"}}},
+    {"name": "desktop_list_ui", "description": "Inspect interactive UI elements (buttons, inputs, tabs) "
+     "of the active or named Windows app using Windows UI Automation.",
+     "params": {"window_title": {"type": "string"}}},
+    {"name": "desktop_click_by_name", "description": "Find and click/invoke a Windows UI element by "
+     "its visible label via UI Automation (more reliable than pixel coordinates).",
+     "params": {"name": {"type": "string"}, "window_title": {"type": "string"}}},
+    {"name": "desktop_volume", "description": "Get or set Windows speaker volume (0-100) and mute state.",
+     "params": {"level": {"type": "integer"}, "mute": {"type": "boolean"}}},
     {"name": "vision_describe_screen", "description": "Look at the latest desktop screenshot and answer a question about it.",
      "params": {"question": {"type": "string"}}},
     {"name": "vision_find_and_click", "description": "Find a named UI element on the desktop screen and click it.",
@@ -162,6 +170,9 @@ _REGISTRY: dict = {
     "desktop_click": desktop.click_screen,
     "desktop_screenshot": desktop.take_screenshot,
     "desktop_stats": desktop.get_system_stats,
+    "desktop_list_ui": desktop.list_ui_elements,
+    "desktop_click_by_name": desktop.click_ui_element,
+    "desktop_volume": desktop.set_volume,
     "memory_add_task": lambda title, due=None: f"Task #{memory.add_task(title, due)} saved: {title}",
     "memory_complete_task": memory.complete_task,
     "memory_list_tasks": memory.list_tasks,
@@ -180,21 +191,25 @@ _REGISTRY: dict = {
 
 
 def _desktop_notify(title: str, message: str) -> str:
+    import os
     import subprocess
     script = (
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
         "ContentType = WindowsRuntime] | Out-Null; "
-        f"$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
+        "$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
         "[Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
-        f"$x=$t.GetXml(); $t.GetElementsByTagName('text').Item(0).AppendChild("
-        f"$t.CreateTextNode('{title}'))|Out-Null; "
-        f"$t.GetElementsByTagName('text').Item(1).AppendChild("
-        f"$t.CreateTextNode('{message}'))|Out-Null; "
+        "$t.GetElementsByTagName('text').Item(0).AppendChild("
+        "$t.CreateTextNode($env:JARVIS_NOTIFY_TITLE))|Out-Null; "
+        "$t.GetElementsByTagName('text').Item(1).AppendChild("
+        "$t.CreateTextNode($env:JARVIS_NOTIFY_MSG))|Out-Null; "
         "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
         "'Jarvis').Show($t)"
     )
+    env = os.environ.copy()
+    env["JARVIS_NOTIFY_TITLE"] = str(title or "")[:200]
+    env["JARVIS_NOTIFY_MSG"] = str(message or "")[:500]
     subprocess.run(["powershell", "-NoProfile", "-Command", script],
-                   capture_output=True, timeout=15)
+                   capture_output=True, env=env, timeout=15)
     return "Notification shown."
 
 
@@ -353,8 +368,17 @@ _REGISTRY["screen_history_search"] = _screen_search
 def register_skill_tool(name: str, description: str, params: dict,
                         handler, risk: str = "medium"):
     """Sink used by the skills loader."""
-    TOOLS.append({"name": name, "description": description,
-                  "params": {k: {"type": v["type"]} for k, v in params.items()}})
+    norm_params = {
+        k: {"type": v["type"], **({"required": True} if v.get("required") else {})}
+        for k, v in params.items()
+    }
+    entry = {"name": name, "description": description, "params": norm_params}
+    for i, existing in enumerate(TOOLS):
+        if existing["name"] == name:
+            TOOLS[i] = entry
+            break
+    else:
+        TOOLS.append(entry)
     _REGISTRY[name] = handler
     permissions.RISK_LEVELS[name] = risk
 
@@ -366,7 +390,111 @@ def load_all_skills() -> list[str]:
     return skills_pkg.load_skills()
 
 
-def to_openai_schema() -> list:
+CORE_TOOLS = {
+    "desktop_open_app", "desktop_stats", "desktop_notify", "desktop_volume",
+    "memory_add_task", "memory_list_tasks", "memory_complete_task",
+    "memory_add_reminder", "memory_list_reminders",
+    "memory_add_note", "memory_remember", "memory_recall",
+    "memory_daily_briefing", "web_search", "web_weather", "web_open",
+}
+
+DOMAIN_GROUPS: list[tuple[tuple[str, ...], set[str]]] = [
+    (
+        ("phone", "mobile", "android", "adb", "whatsapp", "notification",
+         "battery", "unlock", "tap", "call", "sms", "message"),
+        {"mobile_wake_and_unlock", "mobile_open_app", "mobile_tap",
+         "mobile_type_text", "mobile_press_key", "mobile_screenshot",
+         "mobile_tap_by_text", "mobile_tap_by_id", "mobile_read_screen_text",
+         "mobile_read_notifications", "mobile_shell", "mobile_triage_notifications"},
+    ),
+    (
+        ("dsa", "algorithm", "leetcode", "viva", "revision", "spaced",
+         "pattern", "mistake", "cold solve", "cold-solve", "assisted",
+         "roadmap", "readiness", "c++", "sandbox", "binary search",
+         "dynamic programming", "dp", "graph", "tree", "array", "recursion",
+         "heap", "trie", "problem", "solve", "practice"),
+        {"dsa_session", "dsa_run_code", "dsa_add_problem", "dsa_pattern_quiz",
+         "dsa_readiness", "dsa_recognition_report", "dsa_cold_report",
+         "dsa_log_attempt", "dsa_profile", "dsa_roadmap", "dsa_due_reviews",
+         "dsa_add_mistake", "dsa_mistakes", "dsa_viva_grade",
+         "dsa_recommend_next", "dsa_set_goal", "dsa_viva_dossier"},
+    ),
+    (
+        ("git", "commit", "branch", "diff", "repo", "project", "test",
+         "pytest", "checkpoint", "working on", "yesterday", "benchmark",
+         "reliability", "code"),
+        {"git_status", "git_diff", "git_log", "git_checkpoint", "run_tests",
+         "checkpoint_and_test", "projects_scan", "project_report",
+         "what_was_i_working_on", "jarvis_state", "benchmark_validate",
+         "benchmark_run", "benchmark_report"},
+    ),
+    (
+        ("screen", "screenshot", "click", "type", "hotkey", "press", "window",
+         "focus", "layout", "clipboard", "copy", "paste", "terminal",
+         "powershell", "shell", "command", "cmd", "ocr", "vision", "ram", "cpu",
+         "button", "ui", "volume", "mute", "sound"),
+        {"desktop_run_command", "desktop_hotkey", "desktop_type",
+         "desktop_click", "desktop_screenshot", "desktop_list_ui",
+         "desktop_click_by_name", "desktop_volume",
+         "vision_describe_screen", "vision_find_and_click", "windows_list",
+         "windows_focus", "windows_layout", "clipboard_read", "clipboard_copy",
+         "screen_history_search"},
+    ),
+    (
+        ("http", "www", "url", "site", "website", "browser", "page",
+         "youtube", "google", "fetch", "scrape", "login", "fill", "web"),
+        {"browser_open", "browser_click_text", "browser_click_selector",
+         "browser_fill", "browser_scrape", "browser_screenshot",
+         "web_open", "web_fetch", "web_search"},
+    ),
+    (
+        ("goal", "subgoal", "session", "handoff", "leave off", "context"),
+        {"context_now", "session_start", "session_handoff", "session_end",
+         "goal_add", "goal_update", "goal_list"},
+    ),
+    (
+        ("macro", "background", "automate", "rule", "whenever", "every "),
+        {"event_add_rule", "event_list_rules", "macro_save", "macro_run",
+         "macro_list", "background_run", "background_status"},
+    ),
+    (
+        ("habit", "streak", "note", "activity", "briefing", "prepare",
+         "plan", "day", "delete", "wipe", "hour"),
+        {"memory_search_notes", "memory_habit_done", "memory_log_activity",
+         "memory_recent_activity", "dsa_due_reviews"},
+    ),
+]
+
+
+def select_tools_for_command(command: str, max_tools: int = 24) -> list[dict]:
+    """Return a scoped OpenAI tool schema list for `command` so small local
+    models aren't flooded with all 95 tools on every single turn."""
+    low = (command or "").lower()
+    domain_selected: set[str] = set()
+    for keywords, group_tools in DOMAIN_GROUPS:
+        if any(kw in low for kw in keywords):
+            domain_selected.update(group_tools)
+    # If an active DSA session is in progress, keep DSA tools reachable
+    try:
+        import dsa_session
+        if dsa_session.current_session() is not None:
+            domain_selected.update(DOMAIN_GROUPS[1][1])
+    except Exception:
+        pass
+    # Put intent-matched domain tools FIRST, then core tools, so max_tools
+    # never truncates the exact domain tools requested.
+    seen: set[str] = set()
+    ordered: list[dict] = []
+    for bucket in (domain_selected, CORE_TOOLS):
+        for t in TOOLS:
+            if t["name"] in bucket and t["name"] not in seen:
+                seen.add(t["name"])
+                ordered.append(t)
+    return to_openai_schema(ordered[:max_tools])
+
+
+def to_openai_schema(tools_list: list[dict] | None = None) -> list:
+    items = TOOLS if tools_list is None else tools_list
     return [{
         "type": "function",
         "function": {
@@ -375,10 +503,10 @@ def to_openai_schema() -> list:
             "parameters": {
                 "type": "object",
                 "properties": {k: {"type": v["type"]} for k, v in t["params"].items()},
-                "required": [],
+                "required": [k for k, v in t["params"].items() if v.get("required")],
             },
         },
-    } for t in TOOLS]
+    } for t in items]
 
 
 def execute_tool(name: str, args: dict, channel: str = "api") -> str:

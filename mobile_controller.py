@@ -5,7 +5,7 @@ import tempfile
 import time
 import os
 
-ADB_HOST = os.getenv("ADB_HOST", "127.0.0.1:5555")  # phone's Wi-Fi adb address
+ADB_HOST = os.getenv("ADB_HOST", "").strip()  # phone's Wi-Fi adb address (empty = unconfigured/default USB)
 
 
 class ADBError(RuntimeError):
@@ -13,7 +13,7 @@ class ADBError(RuntimeError):
 
 
 def _adb(*args, timeout=15):
-    cmd = ["adb", "-s", ADB_HOST, *args]
+    cmd = ["adb", *(["-s", ADB_HOST] if ADB_HOST else []), *args]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
@@ -27,6 +27,10 @@ def _adb(*args, timeout=15):
 
 def ensure_connected() -> str:
     """Connect to the phone over Wi-Fi; returns device serial. Raises ADBError if unreachable."""
+    if not ADB_HOST:
+        # Check if a USB device is attached when Wi-Fi ADB_HOST isn't set
+        _adb("get-state")
+        return "usb-default"
     p = subprocess.run(["adb", "connect", ADB_HOST], capture_output=True, text=True, timeout=10)
     out = (p.stdout + p.stderr).strip()
     if "connected" not in out.lower():
@@ -75,7 +79,7 @@ def take_screenshot() -> str:
     fd, path = tempfile.mkstemp(suffix=".png")
     os.close(fd)
     with open(path, "wb") as f:
-        p = subprocess.run(["adb", "-s", ADB_HOST, "exec-out", "screencap", "-p"],
+        p = subprocess.run(["adb", *(["-s", ADB_HOST] if ADB_HOST else []), "exec-out", "screencap", "-p"],
                            stdout=f, stderr=subprocess.PIPE, timeout=20)
     if p.returncode != 0:
         raise ADBError(f"screencap failed: {p.stderr.decode(errors='ignore')}")
@@ -87,7 +91,7 @@ def ui_dump() -> str:
     fd, local = tempfile.mkstemp(suffix=".xml")
     os.close(fd)
     _adb("shell", "uiautomator", "dump", "/sdcard/window_dump.xml", timeout=20)
-    p = subprocess.run(["adb", "-s", ADB_HOST, "pull", "/sdcard/window_dump.xml", local],
+    p = subprocess.run(["adb", *(["-s", ADB_HOST] if ADB_HOST else []), "pull", "/sdcard/window_dump.xml", local],
                        capture_output=True, text=True, timeout=20)
     _adb("shell", "rm", "/sdcard/window_dump.xml", timeout=10)
     if p.returncode != 0:
@@ -147,10 +151,12 @@ def send_shell(shell_cmd: str) -> str:
 
 
 def get_state() -> dict:
+    if not ADB_HOST:
+        return {"device": None, "connected": False, "configured": False}
     try:
         battery = _adb("shell", "dumpsys", "battery", timeout=10)
         level = next((l.split(":")[1].strip() for l in battery.splitlines()
                       if "level" in l), "?")
-        return {"device": ADB_HOST, "connected": True, "battery_level": level}
+        return {"device": ADB_HOST, "connected": True, "configured": True, "battery_level": level}
     except ADBError as e:
-        return {"device": ADB_HOST, "connected": False, "error": str(e)}
+        return {"device": ADB_HOST, "connected": False, "configured": True, "error": str(e)}

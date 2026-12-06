@@ -27,27 +27,52 @@ def _path(name: str) -> str:
     return os.path.join(MACRO_DIR, f"{safe}.json")
 
 
+def record_last_run(steps: list[dict]):
+    """Persist the latest agent run's successful tool calls in chronological order."""
+    clean = [{"tool": s["tool"], "args": s.get("args", {})}
+             for s in steps[:MAX_STEPS] if isinstance(s, dict) and s.get("tool")]
+    if clean:
+        memory.set_pref("last_macro_steps", json.dumps(clean))
+
+
 def save_from_last_run(name: str) -> str:
     """Compile the most recent agent run's successful tool sequence."""
-    steps = []
-    for a in memory.recent_activity(200):
-        if a["kind"] != "tool":
-            continue
-        m = re.match(r"\[[^\]]+\] (\w+) (\{.*\}) -> (.*)", a["detail"], re.S)
-        if not m:
-            continue
-        tool, args_s, result_s = m.groups()
+    raw = memory.get_pref("last_macro_steps")
+    good = []
+    if raw:
         try:
-            ok = json.loads(result_s).get("ok", False)
+            good = json.loads(raw)[:MAX_STEPS]
         except Exception:
-            ok = False
-        steps.append({"tool": tool, "args": json.loads(args_s), "ok": ok})
-    good = [s for s in reversed(steps) if s["ok"]][:MAX_STEPS]
+            good = []
+    if not good:
+        # Fallback: parse activity table in chronological order until the prior command boundary
+        parsed = []
+        for a in memory.recent_activity(200):
+            if a["kind"] == "command" and parsed:
+                break
+            if a["kind"] != "tool":
+                continue
+            m = re.match(r"\[[^\]]+\] (\w+) (\{.*\}) -> (.*)", a["detail"], re.S)
+            if not m:
+                continue
+            tool, args_s, result_s = m.groups()
+            ok = result_s.lstrip().startswith('{"ok": true')
+            if not ok:
+                try:
+                    ok = bool(json.loads(result_s).get("ok", False))
+                except Exception:
+                    ok = False
+            if ok:
+                try:
+                    parsed.append({"tool": tool, "args": json.loads(args_s)})
+                except Exception:
+                    pass
+        good = list(reversed(parsed))[:MAX_STEPS]
     if not good:
         return "No successful tool steps found in recent activity to compile."
     macro = {"name": name, "compiled": memory.get_pref("macro_time") or
              __import__("datetime").datetime.now().isoformat(timespec="seconds"),
-             "steps": [{"tool": s["tool"], "args": s["args"]} for s in reversed(good)]}
+             "steps": [{"tool": s["tool"], "args": s["args"]} for s in good]}
     with open(_path(name), "w") as f:
         json.dump(macro, f, indent=2)
     return f"Macro '{name}' saved with {len(macro['steps'])} deterministic steps."

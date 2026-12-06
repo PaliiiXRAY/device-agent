@@ -21,8 +21,7 @@ from datetime import datetime, timedelta
 import config
 import memory
 
-_conn = None
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 ROADMAP: list[dict] = [
     {"concept": "Arrays",          "sub": ["Traversal", "Two Pointer", "Sliding Window", "Prefix Sum", "Binary Search"]},
@@ -61,12 +60,8 @@ PREREQS: dict[str, list[str]] = {
 READY_THRESHOLD = 50  # prereq mastery needed before a concept is "unlocked"
 
 
-def _db() -> sqlite3.Connection:
-    global _conn
-    if _conn is None:
-        _conn = sqlite3.connect(config.DB_PATH, check_same_thread=False)
-        _conn.row_factory = sqlite3.Row
-        _conn.executescript("""
+def _init_schema(conn: sqlite3.Connection):
+    conn.executescript("""
         CREATE TABLE IF NOT EXISTS dsa_problems(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts TEXT, title TEXT NOT NULL, url TEXT,
@@ -94,15 +89,17 @@ def _db() -> sqlite3.Connection:
             guessed TEXT, correct TEXT, was_correct INTEGER);
         CREATE TABLE IF NOT EXISTS dsa_goal(
             key TEXT PRIMARY KEY, value TEXT);
-        """)
-        # light migrations for columns added after first release
-        cols = {r[1] for r in _conn.execute("PRAGMA table_info(dsa_attempts)")}
-        if "mode" not in cols:
-            _conn.execute("ALTER TABLE dsa_attempts ADD COLUMN mode TEXT DEFAULT 'assisted'")
-        if "pattern_score" not in cols:
-            _conn.execute("ALTER TABLE dsa_attempts ADD COLUMN pattern_score INTEGER")
-        _conn.commit()
-    return _conn
+    """)
+    # light migrations for columns added after first release
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(dsa_attempts)")}
+    if "mode" not in cols:
+        conn.execute("ALTER TABLE dsa_attempts ADD COLUMN mode TEXT DEFAULT 'assisted'")
+    if "pattern_score" not in cols:
+        conn.execute("ALTER TABLE dsa_attempts ADD COLUMN pattern_score INTEGER")
+
+
+def _db() -> sqlite3.Connection:
+    return memory.get_thread_conn("dsa", _init_schema)
 
 
 def _now() -> str:

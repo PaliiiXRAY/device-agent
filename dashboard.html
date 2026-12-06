@@ -28,11 +28,24 @@
   ul { list-style:none; }
   li { padding:5px 0; border-bottom:1px solid #1a2436; font-size:14px; }
   .muted { color:#8aa0bb; font-size:12px; }
+  #topbar { display:flex; align-items:center; justify-content:space-between; padding:8px 14px; background:var(--panel); border-bottom:1px solid #1e293b; gap:10px; font-size:13px; }
+  #topbar select { padding:4px 8px; border-radius:6px; border:1px solid #2b3b52; background:#0f1722; color:var(--text); font-size:12px; }
   #status { padding:6px 14px; font-size:12px; color:#8aa0bb; background:var(--panel); }
 </style>
 </head>
 <body>
 <div id="chat">
+  <div id="topbar">
+    <div><b style="color:var(--accent)" id="brandName">AARVI</b> <span id="healthPill" class="chip">checking…</span></div>
+    <div>Mode: <select id="modeSelect" onchange="setMode(this.value)">
+      <option value="normal">normal</option>
+      <option value="focus">focus</option>
+      <option value="coding">coding</option>
+      <option value="meeting">meeting</option>
+      <option value="night">night</option>
+      <option value="emergency">emergency</option>
+    </select></div>
+  </div>
   <div id="log"></div>
   <div id="inputbar">
     <input id="input" placeholder="Command me… e.g. 'remind me to call mom tomorrow at 6pm'" autofocus>
@@ -50,6 +63,8 @@
   <h3>⚠ Approvals</h3><ul id="approvals"><li class="muted">—</li></ul>
   <h3>Open Tasks</h3><ul id="tasks"><li class="muted">—</li></ul>
   <h3>Reminders</h3><ul id="reminders"><li class="muted">—</li></ul>
+  <h3>Goals</h3><ul id="goals"><li class="muted">—</li></ul>
+  <h3>Macros</h3><ul id="macros"><li class="muted">—</li></ul>
   <h3>Phone</h3><ul id="phone"><li class="muted">—</li></ul>
   <h3>Reliability</h3><ul id="bench"><li class="muted">—</li></ul>
   <h3>Recent Activity</h3><ul id="activity"><li class="muted">—</li></ul>
@@ -95,6 +110,11 @@
   <div id="dsaMsg" class="muted"></div>
 </div>
 <script>
+function esc(s){
+  return String(s ?? '').replace(/[&<>"']/g, c => (
+    {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]
+  ));
+}
 const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
 const ws = new WebSocket(wsProto + '://' + location.host + '/agent/ws');
 function add(cls, text){ const d=document.createElement('div'); d.className='msg '+cls;
@@ -112,6 +132,12 @@ es.onmessage = e => {
     if (ev.heard) document.getElementById('vHeard').textContent = '🎤 heard: ' + ev.heard;
     if (ev.asked) document.getElementById('vAsked').textContent = '🧠 you asked: ' + ev.asked;
     if (ev.says) document.getElementById('vSays').textContent = '💬 says: ' + ev.says;
+    else if (ev.status === 'tool') {
+      document.getElementById('vSays').textContent = '💬 says: ⚙ ' + (ev.tool || 'working');
+      add('sys', '⚙ tool: ' + (ev.tool || '') + ' ' + JSON.stringify(ev.args || {}).slice(0, 120));
+    }
+    else if (ev.status === 'planning' && ev.plan) add('sys', '🧭 plan:\n' + ev.plan);
+    else if (ev.status === 'error') document.getElementById('vSays').textContent = '💬 says: ⚠ ' + (ev.detail || 'error');
     if (typeof ev.energy !== 'undefined') {
       const bar = document.getElementById('vBar');
       const txt = document.getElementById('vEnergy');
@@ -173,9 +199,9 @@ async function dsViva(){
 }
 function dsRenderTests(t){
   document.getElementById('dsTests').innerHTML =
-    `<div>${t.all_passed ? '✓' : '✗'} ${t.passed}/${t.total} tests · avg ${Math.round(t.avg_time_ms||0)} ms</div>` +
-    (t.compile_error ? `<div class="muted">${t.compile_error.slice(0,300)}</div>` :
-      t.results.map(r=>`<div class="muted">test ${r.test}: ${r.passed?'✓':'✗'}${r.timeout?' (TIMEOUT)':''} expected '${(r.expected||'').slice(0,40)}' got '${(r.got||'').slice(0,40)}'</div>`).join(''));
+    `<div>${t.all_passed ? '✓' : '✗'} ${Number(t.passed)||0}/${Number(t.total)||0} tests · avg ${Math.round(t.avg_time_ms||0)} ms</div>` +
+    (t.compile_error ? `<div class="muted">${esc(t.compile_error.slice(0,300))}</div>` :
+      t.results.map(r=>`<div class="muted">test ${Number(r.test)||0}: ${r.passed?'✓':'✗'}${r.timeout?' (TIMEOUT)':''} expected '${esc((r.expected||'').slice(0,40))}' got '${esc((r.got||'').slice(0,40))}'</div>`).join(''));
 }
 function dsStep(d){
   if (!dsSteps.length) return;
@@ -216,7 +242,7 @@ async function refreshDsa(){
     const s = await (await fetch('/dsa/session')).json();
     document.getElementById('dsStage').textContent = s.stage || 'idle';
     document.getElementById('dsProblem').innerHTML = s.problem
-      ? `<b>${s.problem.title}</b> <span class="muted">${s.problem.concept} · ${s.problem.difficulty} · ${s.mode||''}</span><br>${s.problem.statement}`
+      ? `<b>${esc(s.problem.title)}</b> <span class="muted">${esc(s.problem.concept)} · ${esc(s.problem.difficulty)} · ${esc(s.mode||'')}</span><br>${esc(s.problem.statement)}`
       : '';
     document.getElementById('dsGuessRow').style.display = s.stage==='recognize'?'flex':'none';
     document.getElementById('dsExplainRow').style.display = s.stage==='understand'?'flex':'none';
@@ -239,11 +265,11 @@ async function refreshDsa(){
     document.getElementById('dsaNext').textContent = rec.recommendation;
     const due = await (await fetch('/dsa/reviews')).json();
     document.getElementById('dsaDue').innerHTML = due.length
-      ? due.slice(0,6).map(x=>`<li>${x.title}<div class="muted">${x.concept} · due ${x.next_review}</div></li>`).join('')
+      ? due.slice(0,6).map(x=>`<li>${esc(x.title)}<div class="muted">${esc(x.concept)} · due ${esc(x.next_review)}</div></li>`).join('')
       : '<li class="muted">nothing due</li>';
     const ms = await (await fetch('/dsa/mistakes')).json();
     document.getElementById('dsaMistakes').innerHTML = ms.filter(m=>m.status!=='fixed').slice(0,5)
-      .map(m=>`<div><span class="chip">x${m.times_seen} ${m.status}</span>${m.concept}: ${m.description}</div>`).join('')
+      .map(m=>`<div><span class="chip">x${Number(m.times_seen)||0} ${esc(m.status)}</span>${esc(m.concept)}: ${esc(m.description)}</div>`).join('')
       || 'none recorded';
   } catch(e) {}
 }
@@ -251,34 +277,58 @@ async function refresh(){
   try {
     const ap = await (await fetch('/permissions/pending')).json();
     document.getElementById('approvals').innerHTML = ap.length
-      ? ap.map(x=>`<li>${x.tool} <span class="muted">risk: ${x.risk}</span><br>
-          <button onclick="decide(${x.id},'approved')">✓</button>
-          <button onclick="decide(${x.id},'denied')">✗</button>
-          <div class="muted">${JSON.stringify(x.args).slice(0,120)}</div></li>`).join('')
+      ? ap.map(x=>`<li>${esc(x.tool)} <span class="muted">risk: ${esc(x.risk)}</span><br>
+          <button onclick="decide(${Number(x.id)},'approved')">✓</button>
+          <button onclick="decide(${Number(x.id)},'denied')">✗</button>
+          <div class="muted">${esc(JSON.stringify(x.args).slice(0,120))}</div></li>`).join('')
       : '<li class="muted">none pending</li>';
     const t = await (await fetch('/memory/tasks')).json();
     document.getElementById('tasks').innerHTML = t.length
-      ? t.slice(0,8).map(x=>`<li>${x.title}<div class="muted">${x.due||''}</div></li>`).join('')
+      ? t.slice(0,8).map(x=>`<li>${esc(x.title)}<div class="muted">${esc(x.due||'')}</div></li>`).join('')
       : '<li class="muted">nothing open</li>';
     const r = await (await fetch('/memory/reminders')).json();
     document.getElementById('reminders').innerHTML = r.length
-      ? r.slice(0,8).map(x=>`<li>${x.text}<div class="muted">${x.fire_at} (${x.repeat})</div></li>`).join('')
+      ? r.slice(0,8).map(x=>`<li>${esc(x.text)}<div class="muted">${esc(x.fire_at)} (${esc(x.repeat)})</div></li>`).join('')
       : '<li class="muted">none scheduled</li>';
+    const gs = await (await fetch('/goals')).json();
+    document.getElementById('goals').innerHTML = gs.length
+      ? gs.slice(0,5).map(x=>`<li>${esc(x.title)} <span class="chip">${Number(x.progress)||0}%</span><div class="muted">${esc(x.deadline||'')}</div></li>`).join('')
+      : '<li class="muted">no active goals</li>';
+    const ms = await (await fetch('/macros')).json();
+    const mEl = document.getElementById('macros');
+    mEl.innerHTML = (ms.macros && ms.macros.length)
+      ? ms.macros.slice(0,8).map(m=>`<li>${esc(m)} <button style="float:right;padding:2px 8px;font-size:11px" data-macro="${esc(m)}" onclick="runMacro(this.dataset.macro)">▶</button></li>`).join('')
+      : '<li class="muted">none saved</li>';
     const p = await (await fetch('/phone/state')).json();
     document.getElementById('phone').innerHTML =
-      `<li>${p.connected ? '🟢 connected' : '🔴 disconnected'} ${p.device||''}
-       <div class="muted">battery: ${p.battery_level ?? '—'}</div></li>`;
+      `<li>${p.connected ? '🟢 connected' : '🔴 disconnected'} ${esc(p.device||'')}
+       <div class="muted">${p.configured === false ? 'ADB not configured' : 'battery: ' + esc(p.battery_level ?? '—')}</div></li>`;
+    const h = await (await fetch('/health')).json();
+    document.getElementById('brandName').textContent = (h.assistant || 'AARVI').toUpperCase();
+    document.getElementById('modeSelect').value = h.mode || 'normal';
+    document.getElementById('healthPill').textContent =
+      `${h.ollama_online ? '🟢' : '⚪'} ${h.model || ''} · ${h.tools_registered || 0} tools · ${h.sqlite_journal_mode || 'db'}`;
     const a = await (await fetch('/memory/activity')).json();
     document.getElementById('activity').innerHTML = a.slice(0,8).map(x=>
-      `<li>${x.kind}<div class="muted">${x.ts}</div></li>`).join('') || '<li class="muted">—</li>';
+      `<li>${esc(x.kind)}<div class="muted">${esc(x.ts)}</div></li>`).join('') || '<li class="muted">—</li>';
     const b = await (await fetch('/bench/report')).json();
     document.getElementById('bench').innerHTML = b.message
       ? '<li class="muted">no runs yet — say "run the benchmark"</li>'
-      : `<li><b>${b.overall_pct}%</b> over ${b.runs} runs
-          <div class="muted">${Object.entries(b.by_category).map(([c,s])=>`${c} ${s}`).join(' · ')}</div>
-          <div class="muted">avg ${b.avg_latency_ms} ms · ${b.avg_tokens} tok · ${b.avg_steps} steps</div>
-          ${b.most_common_failures?.length ? `<div class="muted">⚠ ${b.most_common_failures[0]}</div>` : ''}</li>`;
+      : `<li><b>${Number(b.overall_pct)||0}%</b> over ${Number(b.runs)||0} runs
+          <div class="muted">${Object.entries(b.by_category).map(([c,s])=>`${esc(c)} ${esc(s)}`).join(' · ')}</div>
+          <div class="muted">avg ${Number(b.avg_latency_ms)||0} ms · ${Number(b.avg_tokens)||0} tok · ${Number(b.avg_steps)||0} steps</div>
+          ${b.most_common_failures?.length ? `<div class="muted">⚠ ${esc(b.most_common_failures[0])}</div>` : ''}</li>`;
   } catch(e) {}
+}
+async function setMode(m){
+  await fetch(`/mode/${encodeURIComponent(m)}`, {method:'POST'});
+  refresh();
+}
+async function runMacro(name){
+  add('sys', '▶ running macro: ' + name);
+  const res = await (await fetch(`/macros/${encodeURIComponent(name)}/run`, {method:'POST'})).json();
+  add('bot', res.result || '(macro done)');
+  refresh();
 }
 setInterval(refresh, 10000);
 setInterval(refreshDsa, 30000); refreshDsa();

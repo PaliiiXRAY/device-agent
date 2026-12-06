@@ -17,26 +17,23 @@ import modes
 import tools_schema
 import semantic
 
-SYSTEM_PROMPT = """You are {name}, an autonomous personal assistant controlling two devices:
-1. A {os_name} desktop (desktop_*, windows_*, web_* tools).
-2. An Android phone reachable over ADB (mobile_* tools). Phone: {adb}.
+SYSTEM_PROMPT = """You are {name}, a helpful personal assistant controlling two devices:
+1. A {os_name} desktop (desktop_*, windows_*, web_*, browser_* tools).
+2. An Android phone over ADB (mobile_* tools). Phone: {adb}.
 
-You manage the user's life through memory_* tools: tasks, reminders (they fire
-automatically — schedule them rather than just noting them), notes, semantic
-facts, habits, and an activity journal.
+You also manage tasks, reminders (scheduled automatically), notes, semantic facts,
+habits, sessions, goals, and a C++ DSA tutor (dsa_* tools).
 
 Rules:
-- For multi-step requests, call `plan` FIRST to lay out steps, then execute
-  them one at a time. Verify UI-changing actions with a screenshot before the
-  next step; use vision_find_and_click instead of guessing coordinates.
-- Mentions of a time/frequency ("every day", "tomorrow at 9") => create a
-  reminder with memory_add_reminder. Current local time: {now}.
+- Call the single best tool directly when an action is needed. Only verify UI-changing
+  actions with a screenshot when multi-step UI navigation is required.
+- Mentions of a time/frequency ("every day", "tomorrow at 9") => use memory_add_reminder.
+  Current local time: {now}.
 - Things to do later => memory_add_task. Facts worth keeping => memory_remember.
-- Completed notable things => memory_log_activity.
-- HIGH/CRITICAL risk tools will pause for human approval automatically; if a
-  tool returns "Permission denied", stop and tell the user to approve it.
+- HIGH/CRITICAL risk tools pause for human approval; if a tool returns
+  "Permission denied", stop and tell the user to approve it.
 - If the phone is unreachable, report the ADB error instead of retrying forever.
-- When done, reply with a short plain-text summary. Personality: {verbosity}
+- When done, reply with a short plain-text summary (no raw JSON). Personality: {verbosity}
 """
 
 PLAN_PROMPT = """User request: {request}
@@ -98,28 +95,38 @@ def get_client():
 
 
 def _primary_client():
+    import os
     from openai import OpenAI
     if config.LLM_PROVIDER == "gemini":
         return OpenAI(api_key=config.GEMINI_API_KEY,
                       base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
-    return OpenAI(api_key=config.OPENAI_API_KEY)
+    base_url = os.getenv("OPENAI_BASE_URL") or None
+    return OpenAI(api_key=config.OPENAI_API_KEY or "ollama", base_url=base_url)
 
 
 def _chat(client, model, messages, tools=None):
     """chat.completions wrapper with automatic Ollama fallback. Returns
     (message, backend_name, usage). Raises only if both backends fail."""
+    import os
+    effective_tools = tools_schema.to_openai_schema() if tools is None else tools
+    kwargs = {"model": model, "messages": messages}
+    if effective_tools:
+        kwargs["tools"] = effective_tools
     try:
-        resp = client.chat.completions.create(
-            model=model, messages=messages, tools=tools or tools_schema.to_openai_schema())
+        resp = client.chat.completions.create(**kwargs)
         return resp.choices[0].message, "primary", _usage(resp)
     except Exception as primary_err:
-        ollama_model = __import__("os").getenv("OLLAMA_MODEL", "llama3.1")
+        base_url = str(getattr(client, "base_url", "") or "")
+        if "11434" in base_url:
+            raise primary_err
+        ollama_model = os.getenv("OLLAMA_MODEL", "llama3.1")
         try:
             from openai import OpenAI
             local = OpenAI(api_key="ollama", base_url="http://localhost:11434/v1")
-            resp = local.chat.completions.create(
-                model=ollama_model, messages=messages,
-                tools=tools or tools_schema.to_openai_schema())
+            local_kwargs = {"model": ollama_model, "messages": messages}
+            if effective_tools:
+                local_kwargs["tools"] = effective_tools
+            resp = local.chat.completions.create(**local_kwargs)
             return resp.choices[0].message, f"ollama({ollama_model})", _usage(resp)
         except Exception:
             raise primary_err
@@ -134,10 +141,11 @@ def _usage(resp) -> dict:
 
 
 def tool_selection_probe(user_command: str) -> dict:
-    """Benchmark probe: one LLM call with the full tool schema but NO execution.
+    """Benchmark probe: one LLM call with scoped tool schema and NO execution.
     Returns which tools the model would call first, cost and latency — the
     cheap way to measure tool selection without side effects."""
     import time
+    tools_schema.load_all_skills()
     client = _primary_client()
     messages = [{"role": "system", "content": SYSTEM_PROMPT.format(
         name=config.ASSISTANT_NAME, os_name=platform.system(), adb=config.ADB_HOST,
@@ -145,12 +153,17 @@ def tool_selection_probe(user_command: str) -> dict:
         {"role": "user", "content": user_command}]
     t0 = time.perf_counter()
     try:
+        scoped = tools_schema.select_tools_for_command(user_command)
         msg, backend, usage = _chat(client, _route_model(user_command, "execute"),
-                                    messages)
+                                    messages, tools=scoped)
         latency_ms = int((time.perf_counter() - t0) * 1000)
-        calls = [{"tool": c.function.name,
-                  "args": json.loads(c.function.arguments or "{}")}
-                 for c in (msg.tool_calls or [])]
+        calls = []
+        for c in (msg.tool_calls or []):
+            try:
+                args = json.loads(c.function.arguments or "{}") if isinstance(c.function.arguments, str) else (c.function.arguments or {})
+            except Exception:
+                args = {}
+            calls.append({"tool": c.function.name, "args": args})
         return {"ok": True, "tool_calls": calls, "backend": backend,
                 "latency_ms": latency_ms, "usage": usage,
                 "reply": (msg.content or "")[:500]}
@@ -174,17 +187,51 @@ def is_dangerous(text: str) -> bool:
     return any(p in t for p in config.DANGEROUS_PATTERNS)
 
 
+def _strip_think(text: str) -> str:
+    """Strip <think>...</think> reasoning blocks emitted by thinking models."""
+    import re
+    s = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+    return s
+
+
+def _fast_path(user_command: str) -> str | None:
+    """Handle instant deterministic intents in 0 tokens / 0 LLM latency."""
+    low = " ".join((user_command or "").lower().strip(" .!?").split())
+    if low in ("approve", "yes approve", "allow", "confirm"):
+        import permissions
+        ok, msg = permissions.resolve_latest_pending("approved")
+        return msg if ok else None
+    if low in ("deny", "reject", "no deny"):
+        import permissions
+        ok, msg = permissions.resolve_latest_pending("denied")
+        return msg if ok else None
+    if low in ("what time is it", "what's the time", "whats the time",
+               "current time", "tell me the time", "time"):
+        return datetime.now().strftime("It is %I:%M %p (%A, %d %B %Y).")
+    if low in ("what is today's date", "what's the date", "whats the date",
+               "today's date", "current date", "date"):
+        return datetime.now().strftime("Today is %A, %d %B %Y.")
+    return None
+
+
 def _rescue_pseudo_tool_call(content: str):
     """Small models often emit a tool call as *plain JSON text* in the message
     body instead of the structured `tool_calls` field. If we treat that text as
     the final answer, the assistant speaks raw JSON. Detect that shape and
     return (name, args) so the caller can execute it for real; else None."""
-    s = (content or "").strip()
+    s = _strip_think(content)
+    if s.startswith("```"):
+        lines = [ln for ln in s.splitlines() if not ln.strip().startswith("```")]
+        s = "\n".join(lines).strip()
+    if ";" in s and s.startswith("{"):
+        s = s.split(";", 1)[0].strip()
     if not s.startswith("{") or not s.endswith("}"):
         return None
     try:
         obj = json.loads(s)
     except Exception:
+        return None
+    if not isinstance(obj, dict):
         return None
     # shapes: {"name": "...", "parameters"/"arguments": {...}} or {"function": {...}}
     name = obj.get("name") or (obj.get("function") or {}).get("name")
@@ -200,7 +247,7 @@ def _rescue_pseudo_tool_call(content: str):
             args = json.loads(args)
         except Exception:
             args = {}
-    return name, args or {}
+    return name, (args if isinstance(args, dict) else {})
 
 
 def _route_model(user_command: str, phase: str) -> str:
@@ -228,13 +275,30 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                            "blocked by the safety gate. Set ALLOW_DANGEROUS=1 to override.",
                 "plan": "", "log": []}
 
-    client = _primary_client()
+    fast = _fast_path(user_command)
+    if fast is not None:
+        memory.log_message(channel, "user", user_command)
+        memory.log_message(channel, "assistant", fast)
+        memory.log_activity("command", f"[{channel}|fast_path] {user_command}")
+        _speak_hud({"asked": user_command})
+        _speak_hud({"status": "done", "says": fast[:200]})
+        return {"summary": fast, "plan": "", "log": [], "backend": "fast_path",
+                "metrics": {"steps": 0, "retries": 0, "latency_ms": 0,
+                            "tokens": {"prompt_tokens": 0, "completion_tokens": 0}}}
 
-    # --- planning phase (cheap, tools disabled) ---
-    try:
-        plan_text = _plan(client, _route_model(user_command, "plan"), user_command)
-    except Exception:
-        plan_text = ""
+    tools_schema.load_all_skills()
+    scoped_tools = tools_schema.select_tools_for_command(user_command)
+    client = _primary_client()
+    _speak_hud({"asked": user_command})
+
+    # --- planning phase (skipped for voice & short commands to cut latency) ---
+    should_plan = (channel != "voice" and len(user_command.split()) > 10)
+    plan_text = ""
+    if should_plan:
+        try:
+            plan_text = _plan(client, _route_model(user_command, "plan"), user_command)
+        except Exception:
+            plan_text = ""
     memory.log_activity("plan", f"[{channel}] {plan_text or '(planning skipped)'}")
     agent_brain_event = {"status": "planning", "plan": plan_text}
     _speak_hud(agent_brain_event)
@@ -242,7 +306,7 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
     # For voice, keep only last few turns to avoid ghost history loops
     hist_limit = 4 if channel == "voice" else 12
     history = memory.recent_messages(channel, limit=hist_limit)
-    recall_ctx = semantic.recall_context(user_command, k=4)
+    recall_ctx = semantic.recall_context(user_command, k=3)
     try:
         import context_engine
         ctx_block = context_engine.build_context(channel)
@@ -251,7 +315,7 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
     messages = [{"role": "system", "content": SYSTEM_PROMPT.format(
         name=config.ASSISTANT_NAME,
         os_name=platform.system(),
-        adb=config.ADB_HOST,
+        adb=config.ADB_HOST or "(not configured)",
         now=datetime.now().strftime("%Y-%m-%d %H:%M %A"),
         verbosity=modes.verbosity(),
     )}]
@@ -288,14 +352,14 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                               + (json.dumps(log[-2:]) if log else "no steps completed yet")
                               + ". Want me to keep going or try a simpler approach?")
                 memory.log_message(channel, "assistant", budget_msg)
-                _speak_hud({"status": "timeout"})
+                _speak_hud({"status": "timeout", "says": budget_msg[:200]})
                 return {"summary": budget_msg, "plan": plan_text, "log": log,
                         "backend": backend, "timed_out": True,
                         "metrics": {"steps": len(log), "retries": retries,
                                     "latency_ms": int((_time.perf_counter() - _t0) * 1000),
                                     "tokens": tokens}}
             msg, backend, usage = _chat(client, _route_model(user_command, "execute"),
-                                        messages)
+                                        messages, tools=scoped_tools)
             tokens["prompt_tokens"] += usage["prompt_tokens"]
             tokens["completion_tokens"] += usage["completion_tokens"]
             messages.append(msg)
@@ -315,14 +379,36 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                     memory.log_activity("tool",
                                         f"[{channel}|{backend}] {name} {args} (rescued) -> "
                                         + __import__("guard").redact(result[:300]))
-                    messages.append({"role": "assistant", "content": msg.content})
-                    messages.append({"role": "tool", "tool_call_id": f"rescued_{len(log)}",
+                    call_id = f"rescued_{len(log)}"
+                    messages.pop()
+                    messages.append({
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": json.dumps(args)},
+                        }],
+                    })
+                    messages.append({"role": "tool", "tool_call_id": call_id,
                                      "content": result})
                     continue
-                summary = msg.content or "(done)"
+                summary = _strip_think(msg.content) or "(done)"
+                ok_steps = [
+                    {"tool": e["tool"], "args": e["args"]}
+                    for e in log
+                    if isinstance(e.get("result"), dict) and e["result"].get("ok")
+                    and not e["tool"].startswith("macro_")
+                ]
+                if ok_steps:
+                    try:
+                        import macros
+                        macros.record_last_run(ok_steps)
+                    except Exception:
+                        pass
                 memory.log_message(channel, "assistant", summary)
                 memory.log_activity("command", f"[{channel}|{backend}] {user_command}")
-                _speak_hud({"status": "done"})
+                _speak_hud({"status": "done", "says": summary[:200]})
                 return {"summary": summary, "plan": plan_text, "log": log,
                         "backend": backend,
                         "metrics": {
@@ -331,7 +417,16 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                             "tokens": tokens}}
 
             for call in msg.tool_calls:
-                args = json.loads(call.function.arguments or "{}")
+                raw_args = call.function.arguments
+                if isinstance(raw_args, dict):
+                    args = raw_args
+                else:
+                    try:
+                        args = json.loads(raw_args or "{}")
+                        if not isinstance(args, dict):
+                            args = {}
+                    except Exception:
+                        args = {}
                 # ---- confidence gate: ambiguous + high-stakes => ask, don't guess
                 import confidence
                 try:

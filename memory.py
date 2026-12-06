@@ -8,16 +8,44 @@ from datetime import datetime, timedelta
 
 import config
 
-_conn = None
-_lock = threading.Lock()
+_tls = threading.local()
+_lock = threading.RLock()
+_init_lock = threading.Lock()
+_initialized_schemas: set[tuple[str, str]] = set()
 
 
-def _db() -> sqlite3.Connection:
-    global _conn
-    if _conn is None:
-        _conn = sqlite3.connect(config.DB_PATH, check_same_thread=False)
-        _conn.row_factory = sqlite3.Row
-        _conn.executescript("""
+def get_thread_conn(schema_name: str = "memory", init_fn=None) -> sqlite3.Connection:
+    """Return a thread-local SQLite connection to config.DB_PATH with WAL mode
+    and busy_timeout enabled. Runs `init_fn(conn)` once per (db_path, schema_name)."""
+    db_path = config.DB_PATH
+    cached = getattr(_tls, "db", None)
+    if cached is not None and cached[0] == db_path:
+        conn = cached[1]
+    else:
+        if cached is not None:
+            try:
+                cached[1].close()
+            except Exception:
+                pass
+        conn = sqlite3.connect(db_path, timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        _tls.db = (db_path, conn)
+
+    key = (db_path, schema_name)
+    if init_fn is not None and key not in _initialized_schemas:
+        with _init_lock:
+            if key not in _initialized_schemas:
+                init_fn(conn)
+                conn.commit()
+                _initialized_schemas.add(key)
+    return conn
+
+
+def _init_schema(conn: sqlite3.Connection):
+    conn.executescript("""
         CREATE TABLE IF NOT EXISTS messages(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts TEXT, channel TEXT, role TEXT, content TEXT);
@@ -69,9 +97,11 @@ def _db() -> sqlite3.Connection:
             subgoals TEXT DEFAULT '[]',      -- JSON [{title, done}]
             status TEXT DEFAULT 'active',    -- active|done|paused
             notes TEXT);
-        """)
-        _conn.commit()
-    return _conn
+    """)
+
+
+def _db() -> sqlite3.Connection:
+    return get_thread_conn("memory", _init_schema)
 
 
 def _now() -> str:
@@ -140,7 +170,7 @@ def mark_fired(reminder_id: int):
     with _lock:
         row = _db().execute("SELECT repeat, fire_at FROM reminders WHERE id=?",
                             (reminder_id,)).fetchone()
-        if row and row["repeat"] != "once":
+        if row and row["repeat"] in ("daily", "weekly", "hourly"):
             step = {"daily": 1, "weekly": 7, "hourly": 0}[row["repeat"]]
             base = datetime.fromisoformat(row["fire_at"])
             nxt = base + (timedelta(hours=1) if step == 0 else timedelta(days=step))

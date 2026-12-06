@@ -81,13 +81,34 @@ def _resample(x, sr_in, sr_out, np):
                      np.arange(len(y)), y).astype(np.float32)
 
 
-def _capture(sd, np, samplerate, frames, timeout=None):
-    """Record `frames` samples and return a mono float32 array at `samplerate`.
+def _select_best_mono(rec, nsr: int, samplerate: int, np):
+    """DC-remove per channel, pick strongest non-clipping channel, and resample."""
+    rec = np.asarray(rec, dtype=np.float32)
+    multi = rec.reshape(-1, 1) if rec.ndim == 1 else rec
+    multi = multi - multi.mean(axis=0, keepdims=True)
+    means = np.abs(multi).mean(axis=0)
+    peaks = np.abs(multi).max(axis=0)
+    live = means > 1e-7
+    nonclip = np.where(live & (peaks < 0.98), means, -1.0)
+    if nonclip.max() > 0:
+        _mic_cfg["best_ch"] = int(nonclip.argmax())
+    elif live.any():
+        _mic_cfg["best_ch"] = int(np.where(live, means, -1.0).argmax())
+    else:
+        _mic_cfg["best_ch"] = 0
+    ci = _mic_cfg["best_ch"]
+    if ci >= multi.shape[1]:
+        ci = 0
+    mono = multi[:, ci].copy()
+    if float(np.abs(mono).max()) > 0.98:
+        mono *= 0.7
+    if nsr != samplerate:
+        mono = _resample(mono, nsr, samplerate, np)
+    return mono.astype(np.float32)
 
-    Captures from the WASAPI 'Microphone Array' at its native rate (usually
-    48 kHz) with anti-aliased resampling to 16 kHz. Selects the strongest
-    non-clipping channel once, then reuses it. Serialized by the mic lock.
-    """
+
+def _capture(sd, np, samplerate, frames, timeout=None):
+    """Record `frames` samples and return a mono float32 array at `samplerate`."""
     if timeout is not None:
         if not _mic_lock.acquire(blocking=True, timeout=timeout):
             return None
@@ -104,43 +125,84 @@ def _capture(sd, np, samplerate, frames, timeout=None):
                          dtype="float32", device=dev)
             sd.wait()
         except Exception:
-            # last-resort fallback: system default at the requested rate
             rec = sd.rec(frames, samplerate=samplerate, channels=1,
                          dtype="float32")
             sd.wait()
             return np.asarray(rec, dtype=np.float32).reshape(-1)
-        rec = np.asarray(rec, dtype=np.float32)
-        multi = rec.reshape(-1, 1) if rec.ndim == 1 else rec
-        # Remove any per-channel DC offset before analysis: some endpoints
-        # expose a channel that is a constant offset, not audio, and it would
-        # otherwise win the "loudest channel" pick.
-        multi = multi - multi.mean(axis=0, keepdims=True)
-        # Always pick the strongest non-clipping channel. We must NOT gate this
-        # on a loudness threshold: on this laptop channel 0 can be dead/near-
-        # silent while the voice lives on channel 1, and the signal is often
-        # quiet enough to never cross a threshold — which left us reading the
-        # dead channel forever.
-        means = np.abs(multi).mean(axis=0)
-        peaks = np.abs(multi).max(axis=0)
-        live = means > 1e-7
-        nonclip = np.where(live & (peaks < 0.98), means, -1.0)
-        if nonclip.max() > 0:
-            _mic_cfg["best_ch"] = int(nonclip.argmax())
-        elif live.any():
-            _mic_cfg["best_ch"] = int(np.where(live, means, -1.0).argmax())
-        else:
-            _mic_cfg["best_ch"] = 0
-        ci = _mic_cfg["best_ch"]
-        if ci >= multi.shape[1]:
-            ci = 0
-        mono = multi[:, ci].copy()
-        if float(np.abs(mono).max()) > 0.98:
-            mono *= 0.7
-        if nsr != samplerate:
-            mono = _resample(mono, nsr, samplerate, np)
-        return mono.astype(np.float32)
+        return _select_best_mono(rec, nsr, samplerate, np)
     finally:
         _mic_lock.release()
+
+
+class _RingAudioStream:
+    """Continuous non-blocking InputStream ring buffer so audio between STT/LLM
+    calls is never dropped. Falls back cleanly if InputStream fails."""
+
+    def __init__(self, sd, np, samplerate: int = 16000, chunk_s: float = 0.5):
+        self.sd = sd
+        self.np = np
+        self.samplerate = samplerate
+        self.chunk_s = chunk_s
+        self.q: queue.Queue = queue.Queue(maxsize=24)
+        self._stream = None
+        self._nsr = samplerate
+
+    def start(self) -> bool:
+        try:
+            with _mic_lock:
+                _resolve_mic(self.sd)
+                dev = _mic_cfg["device"]
+                nsr = _mic_cfg["native_sr"] or self.samplerate
+                nch = _mic_cfg["channels"] or 1
+                self._nsr = nsr
+                block = max(1, int(round(self.chunk_s * nsr)))
+
+                def _cb(indata, frames, time_info, status):
+                    mono = _select_best_mono(indata, self._nsr, self.samplerate, self.np)
+                    try:
+                        self.q.put_nowait(mono)
+                    except queue.Full:
+                        try:
+                            self.q.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            self.q.put_nowait(mono)
+                        except queue.Full:
+                            pass
+
+                self._stream = self.sd.InputStream(
+                    samplerate=nsr, channels=nch, dtype="float32",
+                    device=dev, blocksize=block, callback=_cb
+                )
+                self._stream.start()
+                return True
+        except Exception as e:
+            print(f"[voice] continuous stream fallback ({e})", flush=True)
+            self.stop()
+            return False
+
+    def read(self, timeout: float = 1.0):
+        try:
+            return self.q.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def flush(self):
+        while not self.q.empty():
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+
+    def stop(self):
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
 
 
 # ---------------- TTS ----------------
@@ -155,44 +217,53 @@ def stop_speaking():
 def _speak_edge(text: str) -> bool:
     """Natural neural TTS via edge-tts; plays through the default device.
     Returns False if edge-tts is unavailable. Honors barge-in."""
+    import os
+    import tempfile
     try:
         import asyncio
         import edge_tts
-        import playsound3
     except ImportError:
         return False
+
+    fd, path = tempfile.mkstemp(prefix="aarvi_tts_", suffix=".mp3", dir=config.DATA_DIR)
+    os.close(fd)
 
     async def _gen():
-        voice = __import__("os").getenv("TTS_VOICE", "en-US-GuyNeural")
-        out = __import__("os").path.join(config.DATA_DIR, "tts.mp3")
-        await edge_tts.Communicate(text[:600], voice).save(out)
-        return out
+        voice = os.getenv("TTS_VOICE", "en-US-GuyNeural")
+        await edge_tts.Communicate(text[:600], voice).save(path)
+        return path
 
     try:
-        path = asyncio.run(_gen())
-    except Exception:
-        return False
-    try:
-        import time
-        import pygame
-        pygame.mixer.init()
-        sound = pygame.mixer.Sound(path)
-        chan = sound.play()
-        while chan.get_busy():
-            if _stop_speaking.is_set():
-                chan.stop()
-                return True
-            time.sleep(0.05)
-        return True
-    except ImportError:
+        asyncio.run(_gen())
         try:
-            import playsound3
-            playsound3.playsound(path)
+            import time
+            import pygame
+            if not pygame.mixer.get_init():
+                pygame.mixer.init()
+            sound = pygame.mixer.Sound(path)
+            chan = sound.play()
+            while chan.get_busy():
+                if _stop_speaking.is_set():
+                    chan.stop()
+                    return True
+                time.sleep(0.05)
             return True
+        except ImportError:
+            try:
+                import playsound3
+                playsound3.playsound(path)
+                return True
+            except Exception:
+                return False
         except Exception:
             return False
     except Exception:
         return False
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def speak(text: str):
@@ -333,19 +404,27 @@ class VoiceLoop(threading.Thread):
 
         print(f"[voice] listening for wake words: {config.WAKE_WORDS}")
         self._start_kill_switch()
-        self._start_barge_in()
+        stream = _RingAudioStream(sd, np, samplerate=samplerate, chunk_s=0.5)
+        use_stream = stream.start()
+        if not use_stream:
+            self._start_barge_in()
         buf: list = []                  # rolling [(chunk, energy), ...] history
         speech: list = []               # accumulates CURRENT utterance (raw chunks)
         quiet = 0                       # consecutive below-threshold chunks
         endpoint = False                # True when utterance is complete
         while True:
             try:
-                chunk = _capture(sd, np, samplerate, frame)
+                chunk = stream.read(timeout=1.0) if use_stream else _capture(sd, np, samplerate, frame)
                 if chunk is None:
                     continue
                 energy = float(np.abs(chunk).mean())
-                # mute mic while speaking (avoid echo)
+                # If speaking: allow barge-in on loud speech and skip self-echo
                 if _tts_lock.locked():
+                    if use_stream and energy > 0.025:
+                        stop_speaking()
+                    speech.clear()
+                    quiet = 0
+                    endpoint = False
                     continue
                 # track the ambient noise floor (fast down, very slow up) and
                 # gate relative to it instead of a fixed constant
@@ -396,6 +475,12 @@ class VoiceLoop(threading.Thread):
                 quiet = 0
                 endpoint = False
                 snr = self._snr_db(audio)
+                if snr < 5.5:
+                    print(f"[voice-debug] REJECTED (pre-gate low-SNR {snr:.1f}dB)", flush=True)
+                    continue
+                if not self._has_speech(audio):
+                    print(f"[voice-debug] REJECTED (Silero VAD: no speech)", flush=True)
+                    continue
                 print(f"[voice-debug] transcribe {len(audio)/samplerate:.1f}s "
                       f"({len(audio)} samples) snr={snr:.1f}dB", flush=True)
                 text, st = self._stt(audio)
@@ -469,34 +554,79 @@ class VoiceLoop(threading.Thread):
                     speak("Okay, I'll stop listening for now.")
                     buf.clear()
                     continue
+                # Fast-path voice approval/denial so blocked high-risk tools
+                # can be approved by voice without deadlocking
+                norm_cmd = cl.strip(" .!?")
+                if norm_cmd in ("approve", "yes approve", "allow", "confirm", "yes allow"):
+                    import permissions
+                    ok, msg = permissions.resolve_latest_pending("approved")
+                    if ok:
+                        speak(msg)
+                        continue
+                if norm_cmd in ("deny", "reject", "no deny", "cancel approval"):
+                    import permissions
+                    ok, msg = permissions.resolve_latest_pending("denied")
+                    if ok:
+                        speak(msg)
+                        continue
+
+                if self.busy:
+                    speak("Still working on the previous command. Say approve or deny if prompted.")
+                    continue
+
                 self._extend_conversation()
                 print(f"[voice] command: {cmd}")
                 speak("On it.")
-                self.busy = True
-                last_ans = getattr(self, "_last_ans", "")
-                try:
-                    import agent_brain  # lazy: avoids circular import at module load
-                    result = agent_brain.run_agent(cmd, channel="voice")
-                except Exception as e:
-                    print(f"[voice] agent error: {e}")
-                    speak("Sorry, I hit an error running that.")
-                    continue
-                finally:
-                    self.busy = False
+                self._dispatch_agent(cmd, buf)
+            except KeyboardInterrupt:
+                if use_stream:
+                    stream.stop()
+                return
+            except Exception as e:
+                print(f"[voice] loop error: {e}")
+
+    def _dispatch_agent(self, cmd: str, buf: list):
+        """Run agent_brain on a worker thread so VoiceLoop stays responsive for
+        voice approvals ('approve'/'deny') and barge-in."""
+        self.busy = True
+
+        def _worker():
+            last_ans = getattr(self, "_last_ans", "")
+            try:
+                import agent_brain
+                result = agent_brain.run_agent(cmd, channel="voice")
                 ans = (result.get("summary") or "").strip()
                 if ans and ans.lower() == last_ans.lower() and len(ans) > 10:
                     speak("Seems like I'm looping — starting fresh.")
                     self._last_cmd = 0
                     self._last_ans = ""
                     buf.clear()
-                    continue
+                    return
                 self._last_ans = ans.lower()
                 speak(ans)
-            except KeyboardInterrupt:
-                return
             except Exception as e:
-                import traceback
-                print(f"[voice] loop error: {e}")
+                print(f"[voice] agent error: {e}")
+                speak("Sorry, I hit an error running that.")
+            finally:
+                self.busy = False
+
+        threading.Thread(target=_worker, daemon=True, name="voice-agent").start()
+
+    @staticmethod
+    def _has_speech(audio) -> bool:
+        """Silero VAD pre-filter via faster-whisper before running Whisper STT."""
+        try:
+            from audio_prep import prep_speech
+            from faster_whisper.vad import VadOptions, get_speech_timestamps
+            cleaned = prep_speech(audio, samplerate=16000)
+            ts = get_speech_timestamps(
+                cleaned,
+                vad_options=VadOptions(threshold=0.30, min_speech_duration_ms=100),
+                sampling_rate=16000,
+            )
+            return bool(ts)
+        except Exception:
+            return True
 
     # Whisper hallucination filter: on near-silent / noisy audio, Whisper loves
     # to emit "What?", "Thanks for watching", "you", "So", "Okay. Okay. Okay."
@@ -645,7 +775,12 @@ class VoiceLoop(threading.Thread):
         audio = np.concatenate(buf).flatten() if buf else np.array([])
         if audio.size == 0:
             return ""
-        return self._stt(audio)[0]
+        if self._snr_db(audio) < 5.5:
+            return ""
+        text, st = self._stt(audio)
+        if st["no_speech"] > 0.55 or st["logprob"] < -1.05 or st["speech_s"] < 0.35:
+            return ""
+        return text if self._is_real_speech(text) else ""
 
 
 def start_voice() -> VoiceLoop | None:

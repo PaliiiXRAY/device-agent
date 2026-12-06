@@ -25,16 +25,11 @@ from datetime import datetime
 import config
 import memory
 
-_conn = None
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 
-def _db() -> sqlite3.Connection:
-    global _conn
-    if _conn is None:
-        _conn = sqlite3.connect(config.DB_PATH, check_same_thread=False)
-        _conn.row_factory = sqlite3.Row
-        _conn.executescript("""
+def _init_schema(conn: sqlite3.Connection):
+    conn.executescript("""
         CREATE TABLE IF NOT EXISTS bench_runs(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts TEXT, task_id TEXT, category TEXT, mode TEXT,
@@ -42,9 +37,11 @@ def _db() -> sqlite3.Connection:
             tools_selected TEXT, tools_expected TEXT,
             steps INTEGER, retries INTEGER,
             latency_ms INTEGER, tokens INTEGER, backend TEXT);
-        """)
-        _conn.commit()
-    return _conn
+    """)
+
+
+def _db() -> sqlite3.Connection:
+    return memory.get_thread_conn("benchmarks", _init_schema)
 
 
 # ---------------- golden tasks ----------------
@@ -288,7 +285,7 @@ def _record(task: dict, mode: str, r: dict):
              json.dumps(task["expected_tools"] + task["tools_any"]),
              r.get("steps", 0), r.get("retries", 0), r["latency_ms"],
              r["tokens"], r.get("backend") or ""))
-        _conn.commit()
+        _db().commit()
 
 
 def _now() -> str:

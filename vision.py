@@ -6,6 +6,16 @@ import json
 import os
 
 import agent_brain
+import config
+
+
+def _vision_model() -> str:
+    explicit = os.getenv("VISION_MODEL", "").strip()
+    if explicit:
+        return explicit
+    if "11434" in os.getenv("OPENAI_BASE_URL", ""):
+        return config.LLM_MODEL
+    return "gpt-4o"
 
 
 def _image_data_url(path: str) -> str:
@@ -17,7 +27,7 @@ def describe_screenshot(path: str, question: str) -> str | None:
     """Ask a vision-capable model about a screenshot. Returns None on failure."""
     try:
         client = agent_brain.get_client()
-        model = os.getenv("VISION_MODEL", "gpt-4o")
+        model = _vision_model()
         resp = client.chat.completions.create(
             model=model,
             messages=[{
@@ -39,7 +49,7 @@ def verify_action(before_path: str, after_path: str, expected: str) -> dict | No
     Returns {'success': bool, 'reason': str} or None if vision unavailable."""
     try:
         client = agent_brain.get_client()
-        model = os.getenv("VISION_MODEL", "gpt-4o")
+        model = _vision_model()
         resp = client.chat.completions.create(
             model=model,
             messages=[{
@@ -70,7 +80,7 @@ def find_element(path: str, target: str) -> dict | None:
     'reason': str} with pixel coordinates for click_screen/mobile_tap, or None."""
     try:
         client = agent_brain.get_client()
-        model = os.getenv("VISION_MODEL", "gpt-4o")
+        model = _vision_model()
         resp = client.chat.completions.create(
             model=model,
             messages=[{

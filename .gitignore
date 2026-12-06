@@ -5,3 +5,6 @@ data/
 .pytest_cache/
 .venv/
 *.log
+desktop_screen.png
+*.mp3
+*.wav
