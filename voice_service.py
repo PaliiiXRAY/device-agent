@@ -328,55 +328,151 @@ def speak(text: str):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def active_stt_label() -> str:
+    import os
+    if config.GROQ_API_KEY and config.STT_PROVIDER != "local":
+        return f"groq/{config.GROQ_STT_MODEL}"
+    return f"faster-whisper/{os.getenv('STT_MODEL', 'base')}"
+
+
+def _structuralize_transcript(raw_text: str, use_llm: bool | None = None) -> str:
+    """Repair phonetic mishearings, filler words, and broken grammar so noisy
+    speech turns into a clean, structured command (deterministic + optional LLM)."""
+    import os
+    import re
+    text = " ".join((raw_text or "").split()).strip()
+    if not text:
+        return ""
+    name = config.ASSISTANT_NAME
+    # Instant phonetic repairs (0 ms)
+    phonetic_rules = [
+        (r"\b(?:hey|ok|okay)\s+(?:r\s*v|rv|ar\s*v|army|harvey|avi|arvi|aarbi)\b", f"hey {name}"),
+        (r"\b(?:vice[\s-]+agent|device\s+aging)\b", "device agent"),
+        (r"\b(?:grog|grok)\b", "Groq"),
+        (r"^(?:um|uh|ah|hmm|er)+\b[\s,]*", ""),
+    ]
+    for pat, repl in phonetic_rules:
+        text = re.sub(pat, repl, text, flags=re.IGNORECASE).strip()
+
+    if use_llm is None:
+        use_llm = bool(config.GROQ_API_KEY) or os.getenv("VOICE_LLM_CLEANUP", "0") == "1"
+    if not use_llm or len(text.split()) < 3:
+        return text
+
+    try:
+        from openai import OpenAI
+        if config.GROQ_API_KEY:
+            client = OpenAI(api_key=config.GROQ_API_KEY,
+                            base_url="https://api.groq.com/openai/v1", timeout=6.0)
+            model = os.getenv("GROQ_FAST_MODEL", "llama-3.1-8b-instant")
+        else:
+            import agent_brain
+            client = agent_brain._primary_client()
+            model = config.LLM_MODEL
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system",
+                 "content": f"You are a speech-to-text cleanup filter for an assistant named '{name}'. "
+                            "Fix phonetic mishearings, split/broken words, and grammar while preserving "
+                            "the speaker's exact intent and wake word. Return ONLY the cleaned sentence."},
+                {"role": "user", "content": text},
+            ],
+            max_tokens=120,
+            temperature=0.0,
+        )
+        cleaned = (resp.choices[0].message.content or "").strip()
+        if cleaned and len(cleaned) <= max(200, len(text) * 2):
+            return cleaned
+    except Exception:
+        pass
+    return text
+
+
 # ---------------- STT ----------------
 class VoiceLoop(threading.Thread):
     """Continuous mic loop: waits for wake word, records command, executes."""
 
-    def __init__(self, model_size: str = "base"):
+    def __init__(self, model_size: str = ""):
         super().__init__(daemon=True, name="voice")
-        self.model_size = model_size
+        import os
+        self.model_size = model_size or os.getenv("STT_MODEL", "base")
         self._whisper = None
         self._audio_q: queue.Queue = queue.Queue()
         self.busy = False
 
+    def _stt_groq(self, cleaned_audio) -> tuple | None:
+        """High-accuracy fast cloud STT via Groq whisper-large-v3-turbo."""
+        if not config.GROQ_API_KEY or config.STT_PROVIDER == "local":
+            return None
+        try:
+            import io
+            import wave
+            import numpy as _np
+            from openai import OpenAI
+
+            pcm = (_np.clip(cleaned_audio, -1.0, 1.0) * 32767.0).astype(_np.int16)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(pcm.tobytes())
+            buf.seek(0)
+            buf.name = "speech.wav"
+
+            client = OpenAI(api_key=config.GROQ_API_KEY,
+                            base_url="https://api.groq.com/openai/v1", timeout=10.0)
+            name = config.ASSISTANT_NAME.capitalize()
+            resp = client.audio.transcriptions.create(
+                model=config.GROQ_STT_MODEL,
+                file=buf,
+                language="en",
+                prompt=f"{name}, hey {name}, device agent, Groq, Ollama, DSA, Chrome, Windows.",
+                response_format="verbose_json",
+            )
+            text = (getattr(resp, "text", "") or "").strip()
+            segs = getattr(resp, "segments", None) or []
+            stats = {
+                "no_speech": max((float(s.get("no_speech_prob", 0.0)) if isinstance(s, dict)
+                                  else float(getattr(s, "no_speech_prob", 0.0)) for s in segs), default=0.0 if text else 1.0),
+                "logprob": min((float(s.get("avg_logprob", -0.2)) if isinstance(s, dict)
+                                else float(getattr(s, "avg_logprob", -0.2)) for s in segs), default=-0.2 if text else -9.0),
+                "comp": max((float(s.get("compression_ratio", 1.0)) if isinstance(s, dict)
+                             else float(getattr(s, "compression_ratio", 1.0)) for s in segs), default=1.0),
+                "speech_s": float(len(cleaned_audio)) / 16000.0 if text else 0.0,
+                "backend": f"groq/{config.GROQ_STT_MODEL}",
+            }
+            return text, stats
+        except Exception as e:
+            print(f"[voice] groq STT fallback to local ({e})", flush=True)
+            return None
+
     # lazily load whisper (big import + model download)
     def _stt(self, audio) -> tuple:
+        from audio_prep import prep_speech
+        audio = prep_speech(audio, samplerate=16000)
+
+        groq_res = self._stt_groq(audio)
+        if groq_res is not None:
+            return groq_res
+
         if self._whisper is None:
             from faster_whisper import WhisperModel
             self._whisper = WhisperModel(self.model_size, device="cpu",
                                          compute_type="int8")
-        # --- amplify & normalize before Whisper/VAD ---
-        # This laptop's Intel Smart Sound array mic is low-level and DSP-
-        # processed. prep_speech() strips DC, gates out background-only frames
-        # (improving SNR), then normalizes the remaining speech to a healthy
-        # level for Whisper/VAD. Without this, Whisper gets near-silence +
-        # background and hallucinates fluent-but-wrong sentences.
-        import numpy as _np
-        from audio_prep import prep_speech
-        audio = prep_speech(audio, samplerate=16000)
-        # No initial_prompt: it was being PARROTED back as literal output
-        # ("Okay Aarvi.") instead of transcribing the user. The fuzzy
-        # wake-word matcher downstream handles any name mangling instead.
-        # condition_on_previous_text=False stops Whisper carrying a
-        # hallucination forward into the next transcription.
+        # No initial_prompt on tiny local models: it can be parroted literally.
         segments, _ = self._whisper.transcribe(
             audio, language="en",
             initial_prompt=None,
             condition_on_previous_text=False,
-            # Silero VAD (ONNX, bundled — runs offline). Discards non-speech
-            # audio BEFORE Whisper transcribes, which is the primary defense
-            # against Whisper inventing fake questions ("Are we in your room?",
-            # "What? What?") out of background noise, TV, or fan sounds.
             vad_filter=True,
             vad_parameters={
-                "threshold": 0.30,           # lower = catches quieter speech
+                "threshold": 0.30,
                 "min_silence_duration_ms": 300,
                 "min_speech_duration_ms": 100,
                 "speech_pad_ms": 150,
             },
-            # Keep Whisper's built-in gates permissive here: we make ONE
-            # combined SNR + confidence decision in run() so we can log WHY
-            # a clip was rejected instead of silently dropping real speech.
             no_speech_threshold=0.90,
             compression_ratio_threshold=2.40,
             log_prob_threshold=-2.0,
@@ -389,6 +485,7 @@ class VoiceLoop(threading.Thread):
             "comp": max((getattr(s, "compression_ratio", 9.0) for s in segs), default=9.0),
             "speech_s": sum(max(0.0, getattr(s, "end", 0.0) - getattr(s, "start", 0.0))
                             for s in segs),
+            "backend": f"local/{self.model_size}",
         }
         return text, stats
 
@@ -422,18 +519,13 @@ class VoiceLoop(threading.Thread):
 
         samplerate = 16000
         frame = int(samplerate * 0.5)   # 0.5 s capture chunks
-        window_s = 4.0                  # rolling transcription window (a full
-                                        # phrase like "hey aarvi remind me..."
-                                        # must fit in ONE transcription pass)
-        # Adaptive energy gate: track the ambient noise floor and require a
-        # chunk to sit clearly above it. This laptop mic is quiet and the room
-        # noise floor is high, so a fixed gate either fires on noise forever or
-        # never fires at all.
+        window_s = 12.0                 # max utterance window so natural sentences
+                                        # are NOT chopped mid-word every 4 seconds
         noise_floor = 0.0030
         threshold = 0.0050
         keep = max(1, int(window_s / 0.5))
 
-        print(f"[voice] listening for wake words: {config.WAKE_WORDS}")
+        print(f"[voice] STT={active_stt_label()} | wake words: {config.WAKE_WORDS}")
         self._start_kill_switch()
         stream = _RingAudioStream(sd, np, samplerate=samplerate, chunk_s=0.5)
         use_stream = stream.start()
@@ -496,7 +588,7 @@ class VoiceLoop(threading.Thread):
                 elif speech:
                     speech.append(chunk)        # keep trailing silence as context
                     quiet += 1
-                    if quiet >= 3:              # 1.5 s of silence = done speaking
+                    if quiet >= 2:              # 1.0 s of silence = done speaking
                         endpoint = True
 
                 if not endpoint:
@@ -535,10 +627,9 @@ class VoiceLoop(threading.Thread):
                     reason = "implausible"
                 if reason:
                     print(f"[voice-debug] REJECTED ({reason}): {text!r}", flush=True)
-                    # Surface a short note only when something speech-like
-                    # actually happened; pure background noise stays silent
-                    # so the HUD isn't spammed with rejections.
-                    if text and snr >= 4.0:
+                    # Only show "didn't catch that" on genuine multi-word low-confidence
+                    # attempts, never on brief 1-word fillers like "Hi" or "Um".
+                    if text and snr >= 5.5 and len(audio) >= samplerate * 1.5 and reason != "implausible":
                         try:
                             import agent_brain, json as _j
                             agent_brain._speak("hud", _j.dumps({
@@ -548,7 +639,8 @@ class VoiceLoop(threading.Thread):
                         except Exception:
                             pass
                     continue
-                print(f"[voice-debug] heard: {text!r}", flush=True)
+                text = _structuralize_transcript(text)
+                print(f"[voice-debug] heard ({st.get('backend', 'stt')}): {text!r}", flush=True)
                 try:
                     import agent_brain, json as _j
                     agent_brain._speak("hud", _j.dumps({"status":"idle","heard":text}))

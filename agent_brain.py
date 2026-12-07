@@ -100,8 +100,24 @@ def _primary_client():
     if config.LLM_PROVIDER == "gemini":
         return OpenAI(api_key=config.GEMINI_API_KEY,
                       base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
+    if config.LLM_PROVIDER == "groq" or (config.GROQ_API_KEY and config.LLM_PROVIDER == "auto"):
+        return OpenAI(api_key=config.GROQ_API_KEY,
+                      base_url="https://api.groq.com/openai/v1")
     base_url = os.getenv("OPENAI_BASE_URL") or None
     return OpenAI(api_key=config.OPENAI_API_KEY or "ollama", base_url=base_url)
+
+
+def active_backend_label() -> str:
+    """Human-readable label of which brain model/provider is currently active."""
+    import os
+    if config.LLM_PROVIDER == "gemini":
+        return f"gemini/{config.LLM_MODEL}"
+    if config.LLM_PROVIDER == "groq" or (config.GROQ_API_KEY and config.LLM_PROVIDER == "auto"):
+        return f"groq/{config.GROQ_MODEL}"
+    base_url = os.getenv("OPENAI_BASE_URL", "")
+    if "11434" in base_url:
+        return f"ollama/{config.LLM_MODEL}"
+    return f"{config.LLM_PROVIDER}/{config.LLM_MODEL}"
 
 
 def _msg_to_dict(msg) -> dict:
@@ -295,6 +311,8 @@ def _rescue_pseudo_tool_call(content: str):
 def _route_model(user_command: str, phase: str) -> str:
     """Cheap commands (short, single intent) and planning run on the fast
     model; everything else on the strong model. Saves tokens aggressively."""
+    if config.LLM_PROVIDER == "groq" or (config.GROQ_API_KEY and config.LLM_PROVIDER == "auto"):
+        return config.GROQ_MODEL
     if not FAST_MODEL:
         return config.LLM_MODEL
     if phase == "plan":

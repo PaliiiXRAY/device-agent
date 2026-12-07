@@ -7,10 +7,14 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # --- LLM ---
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai").lower()   # openai | gemini
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai").lower()   # openai | gemini | groq
 LLM_MODEL = os.getenv("LLM_MODEL", "gpt-4o")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+STT_PROVIDER = os.getenv("STT_PROVIDER", "auto").lower()     # auto | groq | local
+GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 
 # --- Phone ---
 ADB_HOST = os.getenv("ADB_HOST", "127.0.0.1:5555")

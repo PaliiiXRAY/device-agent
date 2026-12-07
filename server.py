@@ -154,6 +154,7 @@ def health():
     import os
     import urllib.request
     import modes
+    import voice_service
     wal = None
     try:
         wal = memory._db().execute("PRAGMA journal_mode").fetchone()[0]
@@ -171,7 +172,9 @@ def health():
         "status": "ok",
         "assistant": config.ASSISTANT_NAME,
         "provider": config.LLM_PROVIDER,
-        "model": config.LLM_MODEL,
+        "model": config.GROQ_MODEL if (config.LLM_PROVIDER == "groq" or (config.GROQ_API_KEY and config.LLM_PROVIDER == "auto")) else config.LLM_MODEL,
+        "brain_backend": agent_brain.active_backend_label(),
+        "stt_backend": voice_service.active_stt_label(),
         "base_url": os.getenv("OPENAI_BASE_URL", ""),
         "ollama_online": ollama_ok,
         "ollama_models": ollama_models,

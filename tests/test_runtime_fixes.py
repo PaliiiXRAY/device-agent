@@ -342,3 +342,40 @@ def test_windows_layout_handles_no_active_window(monkeypatch):
     out = windows._layout("coding")
     assert "Applied 'coding' layout" in out
 
+
+def test_audio_prep_strips_low_freq_rumble():
+    import numpy as np
+    import audio_prep
+
+    sr = 16000
+    t = np.arange(sr, dtype=np.float32) / sr
+    rumble = 0.05 * np.sin(2 * np.pi * 60 * t)  # 60 Hz laptop fan/desk rumble
+    filtered = audio_prep._highpass_fft(rumble, samplerate=sr, cutoff_hz=150.0)
+    assert float(np.sqrt(np.mean(filtered ** 2))) < float(np.sqrt(np.mean(rumble ** 2))) * 0.15
+
+    speech = 0.05 * np.sin(2 * np.pi * 500 * t)  # 500 Hz speech formant preserved
+    kept = audio_prep._highpass_fft(speech, samplerate=sr, cutoff_hz=150.0)
+    assert float(np.sqrt(np.mean(kept ** 2))) > float(np.sqrt(np.mean(speech ** 2))) * 0.85
+
+
+def test_transcript_structuralizer_and_backend_labels(monkeypatch):
+    import config
+    import voice_service
+
+    repaired = voice_service._structuralize_transcript(
+        "Um, hey r v check grog inside my vice-agent", use_llm=False
+    )
+    assert repaired.lower().startswith(f"hey {config.ASSISTANT_NAME}")
+    assert "Groq" in repaired
+    assert "device agent" in repaired
+
+    monkeypatch.setattr(config, "GROQ_API_KEY", "")
+    monkeypatch.setattr(config, "STT_PROVIDER", "auto")
+    assert voice_service.active_stt_label().startswith("faster-whisper/")
+
+    monkeypatch.setattr(config, "GROQ_API_KEY", "gsk_test_123")
+    monkeypatch.setattr(config, "LLM_PROVIDER", "groq")
+    assert voice_service.active_stt_label().startswith("groq/")
+    assert agent_brain.active_backend_label().startswith("groq/")
+
+
