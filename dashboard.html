@@ -61,6 +61,11 @@
   <div class="small muted" id="vSays">💬 says: —</div>
   <div class="bar"><div id="vBar" style="width:0%"></div></div>
   <div class="small muted" id="vEnergy">🔊 —</div>
+  <div class="row" style="margin-top:6px">
+    <span class="muted" id="vSpeaker" style="flex:1">🔒 speaker lock: off</span>
+    <button style="padding:3px 8px;font-size:11px" onclick="enrollVoice()">🎙 Enroll</button>
+    <button style="padding:3px 8px;font-size:11px;background:#1e293b;color:var(--text)" onclick="clearVoice()">🔓</button>
+  </div>
   <h3>⚠ Approvals</h3><ul id="approvals"><li class="muted">—</li></ul>
   <h3>Open Tasks</h3><ul id="tasks"><li class="muted">—</li></ul>
   <h3>Reminders</h3><ul id="reminders"><li class="muted">—</li></ul>
@@ -319,7 +324,11 @@ async function refresh(){
     document.getElementById('brandName').textContent = (h.assistant || 'AARVI').toUpperCase();
     document.getElementById('modeSelect').value = h.mode || 'normal';
     document.getElementById('healthPill').textContent =
-      `${h.ollama_online ? '🟢' : '⚪'} ${h.model || ''} · ${h.tools_registered || 0} tools · ${h.sqlite_journal_mode || 'db'}`;
+      `${h.ollama_online ? '🟢' : '⚪'} ${h.brain_backend || h.model || ''} · ${h.stt_backend || 'stt'} · ${h.tools_registered || 0} tools`;
+    const sp = h.speaker_lock || {};
+    document.getElementById('vSpeaker').textContent = sp.enrolled
+      ? `🔒 speaker lock: ON (${sp.samples} sample${sp.samples===1?'':'s'})`
+      : '🔓 speaker lock: off (any voice)';
     const a = await (await fetch('/memory/activity')).json();
     document.getElementById('activity').innerHTML = a.slice(0,8).map(x=>
       `<li>${esc(x.kind)}<div class="muted">${esc(x.ts)}</div></li>`).join('') || '<li class="muted">—</li>';
@@ -337,6 +346,17 @@ async function refreshLogs(){
     const lg = await (await fetch('/logs?lines=25')).json();
     document.getElementById('logsBox').textContent = (lg.lines || []).join('\n') || '—';
   } catch(e) {}
+}
+async function enrollVoice(){
+  add('sys', '🎙 Speak normally for 4 seconds to enroll your voiceprint…');
+  const r = await (await fetch('/voice/enroll', {method:'POST'})).json();
+  add('bot', r.ok ? `Voiceprint enrolled (${r.samples} sample, pitch ${Math.round(r.f0||0)} Hz).` : (r.error || 'Enrollment failed'));
+  refresh();
+}
+async function clearVoice(){
+  const r = await (await fetch('/voice/clear', {method:'POST'})).json();
+  add('bot', r.message || 'Voiceprint cleared.');
+  refresh();
 }
 async function setMode(m){
   await fetch(`/mode/${encodeURIComponent(m)}`, {method:'POST'});

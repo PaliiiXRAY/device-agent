@@ -25,8 +25,17 @@ You also manage tasks, reminders (scheduled automatically), notes, semantic fact
 habits, sessions, goals, and a C++ DSA tutor (dsa_* tools).
 
 Rules:
-- Call the single best tool directly when an action is needed. Only verify UI-changing
-  actions with a screenshot when multi-step UI navigation is required.
+- Call the best general tool(s) to solve any request autonomously:
+  * Open/find any installed Windows app => desktop_open_app (searches PATH, Start Menu, and Store/UWP apps).
+  * Interact inside a desktop app => desktop_list_ui + desktop_click_by_name + desktop_type + desktop_hotkey.
+  * Interact inside a website (play a specific video, search, fill forms, click links) =>
+    browser_open + browser_fill / browser_click_text (or web_open for a direct URL).
+  * Verify UI-changing actions when multi-step navigation is needed.
+- Speech-to-text transcripts may contain minor phonetic typos or broken phrasing:
+  silently repair the sentence structure using context. However, if a voice
+  request is still fragmentary, nonsensical, or ambiguous, DO NOT guess by opening
+  random sites or saving random notes — ask ONE short clarifying question ending
+  with '?'.
 - Mentions of a time/frequency ("every day", "tomorrow at 9") => use memory_add_reminder.
   Current local time: {now}.
 - Things to do later => memory_add_task. Facts worth keeping => memory_remember.
@@ -49,8 +58,8 @@ MAX_TOOL_RETRIES = 3     # per-tool consecutive failure attempts before giving u
 # Hard wall-clock budget so a voice command never leaves the user in silence.
 # Small models sometimes chain tool calls for minutes; we cut them off and
 # report progress instead.
-DEFAULT_MAX_SECONDS = int(__import__("os").getenv("AGENT_MAX_SECONDS", "45"))
-VOICE_MAX_SECONDS = int(__import__("os").getenv("AGENT_VOICE_MAX_SECONDS", "30"))
+DEFAULT_MAX_SECONDS = int(__import__("os").getenv("AGENT_MAX_SECONDS", "60"))
+VOICE_MAX_SECONDS = int(__import__("os").getenv("AGENT_VOICE_MAX_SECONDS", "45"))
 
 RECOVERY_PROMPT = ("The previous tool call FAILED. Do not repeat it identically. "
                    "Diagnose the cause, then either retry with a different approach "

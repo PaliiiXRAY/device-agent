@@ -379,3 +379,43 @@ def test_transcript_structuralizer_and_backend_labels(monkeypatch):
     assert agent_brain.active_backend_label().startswith("groq/")
 
 
+def test_speaker_id_enrollment_and_chatter_filter(tmp_path, monkeypatch):
+    import numpy as np
+    import speaker_id
+    import voice_service
+    import desktop_controller
+
+    monkeypatch.setattr(speaker_id, "VOICEPRINT_PATH", str(tmp_path / "voiceprint.json"))
+    assert speaker_id.is_enrolled() is False
+    sr = 16000
+    t = np.arange(sr, dtype=np.float32) / sr
+    # Synthetic voiced signal (rich harmonics at 130 Hz) vs contrasting voice (260 Hz)
+    my_voice = (0.3 * np.sin(2 * np.pi * 130 * t)
+                + 0.15 * np.sin(2 * np.pi * 260 * t)
+                + 0.08 * np.sin(2 * np.pi * 390 * t)
+                + 0.04 * np.sin(2 * np.pi * 650 * t)).astype(np.float32)
+    other_voice = (0.3 * np.sin(2 * np.pi * 280 * t)
+                   + 0.15 * np.sin(2 * np.pi * 840 * t)
+                   + 0.08 * np.sin(2 * np.pi * 1400 * t)).astype(np.float32)
+
+    enr = speaker_id.enroll_samples([my_voice], sr=sr)
+    assert enr["ok"] is True and speaker_id.is_enrolled() is True
+    assert speaker_id.verify(my_voice, sr=sr)["match"] is True
+    assert speaker_id.verify(other_voice, sr=sr)["match"] is False
+
+    # Chatter filter stops background side remarks in follow-up mode
+    assert voice_service.VoiceLoop._is_ambient_chatter("anyway so there are few things") is True
+    assert voice_service.VoiceLoop._is_ambient_chatter("like") is True
+    assert voice_service.VoiceLoop._is_ambient_chatter("open spotify and play music") is False
+
+    # Phonetic wake repair handles "Are we start..." -> "hey aarvi start..."
+    assert voice_service._structuralize_transcript("Are we start a wake up?", use_llm=False).lower().startswith("hey aarvi")
+
+    # Universal Windows app discovery handles missing apps cleanly without crashing
+    monkeypatch.setattr(desktop_controller, "_list_windows_apps", lambda: [
+        {"Name": "Spotify", "AppID": "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"}
+    ])
+    hit, _ = desktop_controller._find_start_app("spotify")
+    assert hit and hit["Name"] == "Spotify"
+
+

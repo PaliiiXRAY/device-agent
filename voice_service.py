@@ -332,7 +332,7 @@ def active_stt_label() -> str:
     import os
     if config.GROQ_API_KEY and config.STT_PROVIDER != "local":
         return f"groq/{config.GROQ_STT_MODEL}"
-    return f"faster-whisper/{os.getenv('STT_MODEL', 'base')}"
+    return f"faster-whisper/{os.getenv('STT_MODEL', 'small')}"
 
 
 def _structuralize_transcript(raw_text: str, use_llm: bool | None = None) -> str:
@@ -344,10 +344,12 @@ def _structuralize_transcript(raw_text: str, use_llm: bool | None = None) -> str
     if not text:
         return ""
     name = config.ASSISTANT_NAME
-    # Instant phonetic repairs (0 ms)
+    # Instant phonetic repairs (0 ms) — handles common Whisper manglings of "aarvi"
     phonetic_rules = [
-        (r"\b(?:hey|ok|okay)\s+(?:r\s*v|rv|ar\s*v|army|harvey|avi|arvi|aarbi)\b", f"hey {name}"),
+        (r"^(?:hey|ok|okay|hi)?\s*\b(?:are\s+we|r\s*v|rv|ar\s*v|army|harvey|avi|arvi|aarbi|arbi)\b", f"hey {name}"),
+        (r"\b(?:hey|ok|okay)\s+(?:r\s*v|rv|ar\s*v|army|harvey|avi|arvi|aarbi|arbi)\b", f"hey {name}"),
         (r"\b(?:vice[\s-]+agent|device\s+aging)\b", "device agent"),
+        (r"\b(?:you\s+tube)\b", "youtube"),
         (r"\b(?:grog|grok)\b", "Groq"),
         (r"^(?:um|uh|ah|hmm|er)+\b[\s,]*", ""),
     ]
@@ -396,9 +398,10 @@ class VoiceLoop(threading.Thread):
     def __init__(self, model_size: str = ""):
         super().__init__(daemon=True, name="voice")
         import os
-        self.model_size = model_size or os.getenv("STT_MODEL", "base")
+        self.model_size = model_size or os.getenv("STT_MODEL", "small")
         self._whisper = None
         self._audio_q: queue.Queue = queue.Queue()
+        self._recent_clips: list = []
         self.busy = False
 
     def _stt_groq(self, cleaned_audio) -> tuple | None:
@@ -604,6 +607,11 @@ class VoiceLoop(threading.Thread):
                 if not self._has_speech(audio):
                     print(f"[voice-debug] REJECTED (Silero VAD: no speech)", flush=True)
                     continue
+                import speaker_id
+                sp = speaker_id.verify(audio, sr=samplerate)
+                if not sp["match"]:
+                    print(f"[voice-debug] REJECTED ({sp['reason']})", flush=True)
+                    continue
                 print(f"[voice-debug] transcribe {len(audio)/samplerate:.1f}s "
                       f"({len(audio)} samples) snr={snr:.1f}dB", flush=True)
                 text, st = self._stt(audio)
@@ -640,6 +648,9 @@ class VoiceLoop(threading.Thread):
                             pass
                     continue
                 text = _structuralize_transcript(text)
+                self._recent_clips.append(audio)
+                if len(self._recent_clips) > 3:
+                    self._recent_clips.pop(0)
                 print(f"[voice-debug] heard ({st.get('backend', 'stt')}): {text!r}", flush=True)
                 try:
                     import agent_brain, json as _j
@@ -653,10 +664,16 @@ class VoiceLoop(threading.Thread):
                     continue
                 if hit:
                     exact = hit["word"] in low
-                    cmd = low.split(hit["word"], 1)[1].strip(" ,.!?") if exact \
-                        else hit["cmd_from_text"](low)
+                    if exact:
+                        before, after = low.split(hit["word"], 1)
+                        cmd = after.strip(" ,.!?") or before.strip(" ,.!?")
+                    else:
+                        cmd = hit["cmd_from_text"](low)
                 else:
                     cmd = low.strip(" ,.!?")   # conversation-mode follow-up
+                    if self._is_ambient_chatter(cmd):
+                        print(f"[voice-debug] ignored ambient follow-up: {cmd!r}", flush=True)
+                        continue
                 # a "command" that is just the wake word repeated (Whisper heard
                 # "Aarvi. Aarvi." -> cmd became "aarvi") is NOT a real request;
                 # prompt for the actual command instead of guessing.
@@ -670,12 +687,27 @@ class VoiceLoop(threading.Thread):
                 if not cmd:
                     continue
                 # stop phrases
-                stopphr = {"thanks", "that's all", "thats all", "stop", "bye", "goodbye", "done"}
+                stopphr = {
+                    "thanks", "thank you", "that's all", "thats all",
+                    "stop", "stop listening", "go to sleep", "sleep",
+                    "bye", "goodbye", "done", "never mind", "nevermind",
+                    "cancel", "shut up",
+                }
                 cl = cmd.lower()
-                if any(p in cl for p in stopphr) or any(cl.startswith(p + " ") or cl.endswith(" " + p) or cl == p for p in stopphr):
+                if cl in stopphr or any(cl.startswith(p + " ") or cl.endswith(" " + p) for p in stopphr):
                     self._last_cmd = 0
                     speak("Okay, I'll stop listening for now.")
                     buf.clear()
+                    continue
+                if any(p in cl for p in ("enroll my voice", "only listen to my voice", "remember my voice")):
+                    speak("Recording a quick voice sample. Keep speaking for 4 seconds.")
+                    sample = self._record_command_audio(sd, np, samplerate, stream=stream if use_stream else None, max_s=4.5)
+                    clips = list(self._recent_clips[-2:]) + ([sample] if sample.size else [])
+                    res = speaker_id.enroll_samples(clips, sr=samplerate)
+                    speak("Your voiceprint is saved. I will now ignore other voices." if res.get("ok") else res.get("error", "Enrollment failed."))
+                    continue
+                if any(p in cl for p in ("clear my voice", "disable speaker lock", "listen to anyone", "clear voiceprint")):
+                    speak(speaker_id.clear())
                     continue
                 # Fast-path voice approval/denial so blocked high-risk tools
                 # can be approved by voice without deadlocking
@@ -697,10 +729,11 @@ class VoiceLoop(threading.Thread):
                     speak("Still working on the previous command. Say approve or deny if prompted.")
                     continue
 
-                self._extend_conversation()
+                if hit:
+                    self._extend_conversation()
                 print(f"[voice] command: {cmd}")
                 speak("On it.")
-                self._dispatch_agent(cmd, buf)
+                self._dispatch_agent(cmd, buf, had_wake=bool(hit))
             except KeyboardInterrupt:
                 if use_stream:
                     stream.stop()
@@ -708,7 +741,7 @@ class VoiceLoop(threading.Thread):
             except Exception as e:
                 print(f"[voice] loop error: {e}")
 
-    def _dispatch_agent(self, cmd: str, buf: list):
+    def _dispatch_agent(self, cmd: str, buf: list, had_wake: bool = True):
         """Run agent_brain on a worker thread so VoiceLoop stays responsive for
         voice approvals ('approve'/'deny') and barge-in."""
         self.busy = True
@@ -726,6 +759,12 @@ class VoiceLoop(threading.Thread):
                     buf.clear()
                     return
                 self._last_ans = ans.lower()
+                # Only keep follow-up window open if Aarvi asked a question
+                # or the user explicitly woke her; otherwise return to passive mode soon.
+                if ans.endswith("?"):
+                    self._extend_conversation()
+                elif not had_wake:
+                    self._last_cmd = 0
                 speak(ans)
             except Exception as e:
                 print(f"[voice] agent error: {e}")
@@ -734,6 +773,25 @@ class VoiceLoop(threading.Thread):
                 self.busy = False
 
         threading.Thread(target=_worker, daemon=True, name="voice-agent").start()
+
+    @staticmethod
+    def _is_ambient_chatter(cmd: str) -> bool:
+        """Filter unprompted follow-ups (when wake word wasn't spoken) so casual
+        side remarks or fragments don't fire random web searches or notes."""
+        t = (cmd or "").strip().lower().strip(".,!?")
+        if not t:
+            return True
+        allow_short = {"yes", "no", "yeah", "yep", "nope", "approve", "deny",
+                       "allow", "reject", "stop", "cancel", "thanks", "bye", "done"}
+        words = t.split()
+        if len(words) <= 2 and t not in allow_short:
+            return True
+        chatter_prefixes = (
+            "anyway", "and it", "so there", "no it's", "no, it's",
+            "like ", "actually ", "because ", "i don't know", "you know",
+            "that's why", "which is",
+        )
+        return any(t.startswith(p) for p in chatter_prefixes)
 
     @staticmethod
     def _has_speech(audio) -> bool:
@@ -799,11 +857,11 @@ class VoiceLoop(threading.Thread):
     @staticmethod
     def _match_wake(low: str):
         import difflib
-        for w in config.WAKE_WORDS:
+        for w in sorted(config.WAKE_WORDS, key=len, reverse=True):
             if w in low:
                 return {"word": w, "cmd_from_text": lambda t: ""}
         words = low.replace(",", " ").split()
-        for w in config.WAKE_WORDS:
+        for w in sorted(config.WAKE_WORDS, key=len, reverse=True):
             key = w.split()[-1]
             for tw in words:
                 if difflib.SequenceMatcher(None, key, tw).ratio() >= 0.75:
@@ -816,8 +874,8 @@ class VoiceLoop(threading.Thread):
                     return {"word": w, "cmd_from_text": _cmd_from_text}
         return None
 
-    # ---- conversation mode: follow-ups need no wake word for a while ----
-    _CONVERSATION_TIMEOUT = 180   # seconds after a command before passive mode (keep chatty)
+    # ---- conversation mode: short follow-up window (never locks mic forever) ----
+    _CONVERSATION_TIMEOUT = int(__import__("os").getenv("VOICE_FOLLOWUP_SECONDS", "20"))
 
     def _in_conversation(self) -> bool:
         import time
@@ -878,9 +936,9 @@ class VoiceLoop(threading.Thread):
 
         th.Thread(target=_watch, daemon=True).start()
 
-    def _record_command(self, sd, np, samplerate, stream=None) -> str:
+    def _record_command_audio(self, sd, np, samplerate, stream=None, max_s: float = 20.0):
         frame = int(samplerate * 0.5)
-        silence_frames, max_frames = 3, 40
+        silence_frames, max_frames = 3, max(2, int(max_s / 0.5))
         quiet = 0
         buf = []
         for _ in range(max_frames):
@@ -890,11 +948,14 @@ class VoiceLoop(threading.Thread):
             buf.append(chunk)
             if float(np.abs(chunk).mean()) < 0.004:
                 quiet += 1
-                if quiet >= silence_frames:
+                if quiet >= silence_frames and len(buf) >= 4:
                     break
             else:
                 quiet = 0
-        audio = np.concatenate(buf).flatten() if buf else np.array([])
+        return np.concatenate(buf).flatten() if buf else np.array([])
+
+    def _record_command(self, sd, np, samplerate, stream=None) -> str:
+        audio = self._record_command_audio(sd, np, samplerate, stream=stream, max_s=20.0)
         if audio.size == 0:
             return ""
         if self._snr_db(audio) < 5.5 or not self._has_speech(audio):

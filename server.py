@@ -175,6 +175,7 @@ def health():
         "model": config.GROQ_MODEL if (config.LLM_PROVIDER == "groq" or (config.GROQ_API_KEY and config.LLM_PROVIDER == "auto")) else config.LLM_MODEL,
         "brain_backend": agent_brain.active_backend_label(),
         "stt_backend": voice_service.active_stt_label(),
+        "speaker_lock": __import__("speaker_id").status(),
         "base_url": os.getenv("OPENAI_BASE_URL", ""),
         "ollama_online": ollama_ok,
         "ollama_models": ollama_models,
@@ -210,6 +211,30 @@ def vault_names():
         return {"ok": True, "secrets": vault.list_names()}
     except Exception as e:
         return {"ok": False, "secrets": [], "error": str(e)}
+
+
+@app.get("/voice/speaker")
+def voice_speaker_status():
+    import speaker_id
+    return speaker_id.status()
+
+
+@app.post("/voice/enroll")
+def voice_speaker_enroll():
+    import numpy as np
+    import sounddevice as sd
+    import speaker_id
+    import voice_service
+    clip = voice_service._capture(sd, np, 16000, 16000 * 4, timeout=5.0)
+    if clip is None or clip.size == 0:
+        return {"ok": False, "error": "Microphone busy or unavailable."}
+    return speaker_id.enroll_samples([clip], sr=16000)
+
+
+@app.post("/voice/clear")
+def voice_speaker_clear():
+    import speaker_id
+    return {"ok": True, "message": speaker_id.clear()}
 
 
 @app.get("/logs")

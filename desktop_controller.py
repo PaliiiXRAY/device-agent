@@ -22,6 +22,54 @@ def run_terminal_command(cmd: str) -> str:
 
 
 _BLOCKED_APP_EXTS = (".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta")
+_APP_CACHE: dict = {"ts": 0.0, "apps": []}
+
+
+def _list_windows_apps() -> list[dict]:
+    """Query installed Windows Start Menu / Store / Desktop apps via Get-StartApps."""
+    import json
+    import time
+    now = time.time()
+    if _APP_CACHE["apps"] and now - _APP_CACHE["ts"] < 60:
+        return _APP_CACHE["apps"]
+    try:
+        p = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"],
+            capture_output=True, text=True, timeout=10,
+        )
+        raw = (p.stdout or "").strip()
+        if not raw:
+            return []
+        data = json.loads(raw)
+        apps = data if isinstance(data, list) else [data]
+        _APP_CACHE["apps"] = [a for a in apps if isinstance(a, dict) and a.get("Name") and a.get("AppID")]
+        _APP_CACHE["ts"] = now
+        return _APP_CACHE["apps"]
+    except Exception:
+        return []
+
+
+def _find_start_app(query: str) -> tuple[dict | None, list[str]]:
+    """Find best matching installed Windows app by exact, substring, or fuzzy match."""
+    import difflib
+    apps = _list_windows_apps()
+    if not apps:
+        return None, []
+    q = query.strip().lower()
+    for a in apps:
+        if a["Name"].lower() == q:
+            return a, []
+    subs = [a for a in apps if q in a["Name"].lower()]
+    if subs:
+        subs.sort(key=lambda a: len(a["Name"]))
+        return subs[0], [s["Name"] for s in subs[:5]]
+    names = [a["Name"] for a in apps]
+    close = difflib.get_close_matches(query, names, n=5, cutoff=0.55)
+    if close:
+        hit = next((a for a in apps if a["Name"] == close[0]), None)
+        return hit, close
+    return None, []
 
 
 def open_application(app_name: str) -> str:
@@ -36,8 +84,16 @@ def open_application(app_name: str) -> str:
         subprocess.Popen([path])
         return f"Launched {app}."
     if platform.system() == "Windows":
-        os.startfile(app)
-        return f"Requested OS to open {app}."
+        match, suggestions = _find_start_app(app)
+        if match:
+            subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{match['AppID']}"])
+            return f"Launched {match['Name']}."
+        try:
+            os.startfile(app)
+            return f"Requested OS to open {app}."
+        except OSError:
+            hint = f" Closest installed apps: {', '.join(suggestions)}." if suggestions else ""
+            return f"Could not find '{app}' installed on this PC.{hint}"
     raise FileNotFoundError(f"Cannot find application: {app}")
 
 
