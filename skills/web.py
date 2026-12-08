@@ -11,7 +11,12 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
 
 def _validate_http_url(url: str, block_private: bool = False) -> str:
-    parsed = urllib.parse.urlparse((url or "").strip())
+    raw = (url or "").strip()
+    if raw and "://" not in raw:
+        head = raw.split("/", 1)[0]
+        if ":" not in head and ("." in head or head.lower() == "localhost"):
+            raw = f"https://{raw}"
+    parsed = urllib.parse.urlparse(raw)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("Only valid http:// or https:// URLs are allowed.")
     if block_private:
@@ -27,7 +32,7 @@ def _validate_http_url(url: str, block_private: bool = False) -> str:
                     raise ValueError(f"Refused non-public IP address ({ip}).")
         except socket.gaierror:
             pass
-    return url.strip()
+    return raw
 
 
 def _open(url: str) -> str:

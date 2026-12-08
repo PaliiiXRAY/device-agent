@@ -45,15 +45,16 @@ def _ensure():
 
 
 def _open_url(url: str) -> str:
-    from urllib.parse import urlparse
-    parsed = urlparse((url or "").strip())
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    from skills import web
+    try:
+        clean_url = web._validate_http_url(url, block_private=False)
+    except ValueError:
         return "Refused URL: only http:// and https:// URLs are allowed."
 
     def _do():
         p = _ensure()
-        p.goto(url.strip(), wait_until="domcontentloaded", timeout=30000)
-        return f"Opened {url.strip()} — title: {p.title()}"
+        p.goto(clean_url, wait_until="domcontentloaded", timeout=30000)
+        return f"Opened {clean_url} — title: {p.title()}"
     return _run_on_pw_thread(_do)
 
 

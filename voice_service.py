@@ -216,6 +216,15 @@ class _RingAudioStream:
             except queue.Empty:
                 break
 
+    def trim(self, max_items: int = 2):
+        """Drop stale older chunks so CPU Whisper time never puts the loop
+        many seconds behind real-time speech."""
+        while self.q.qsize() > max_items:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+
     def stop(self):
         if self._stream is not None:
             try:
@@ -346,8 +355,8 @@ def _structuralize_transcript(raw_text: str, use_llm: bool | None = None) -> str
     name = config.ASSISTANT_NAME
     # Instant phonetic repairs (0 ms) — handles common Whisper manglings of "aarvi"
     phonetic_rules = [
-        (r"^(?:hey|ok|okay|hi)?\s*\b(?:are\s+we|r\s*v|rv|ar\s*v|army|harvey|avi|arvi|aarbi|arbi)\b", f"hey {name}"),
-        (r"\b(?:hey|ok|okay)\s+(?:r\s*v|rv|ar\s*v|army|harvey|avi|arvi|aarbi|arbi)\b", f"hey {name}"),
+        (r"^(?:hey|ok|okay|hi)?\s*\b(?:are\s+we|our\s+v|r\s*v|rv|ar\s*v|army|harvey|avi|arvi|arvie|aarvie|aarbi|arbi|aavi|alvi)\b", f"hey {name}"),
+        (r"\b(?:hey|ok|okay)\s+(?:are\s+we|our\s+v|r\s*v|rv|ar\s*v|army|harvey|avi|arvi|arvie|aarvie|aarbi|arbi|aavi|alvi|ravi)\b", f"hey {name}"),
         (r"\b(?:vice[\s-]+agent|device\s+aging)\b", "device agent"),
         (r"\b(?:you\s+tube)\b", "youtube"),
         (r"\b(?:grog|grok)\b", "Groq"),
@@ -482,9 +491,16 @@ class VoiceLoop(threading.Thread):
         )
         segs = list(segments)
         text = " ".join(s.text.strip() for s in segs).strip()
+        durs = [max(0.05, getattr(s, "end", 0.0) - getattr(s, "start", 0.0)) for s in segs]
+        tot_d = sum(durs)
+        if segs and tot_d > 0:
+            w_no_speech = sum(getattr(s, "no_speech_prob", 0.0) * d for s, d in zip(segs, durs)) / tot_d
+            w_logprob = sum(getattr(s, "avg_logprob", -9.0) * d for s, d in zip(segs, durs)) / tot_d
+        else:
+            w_no_speech, w_logprob = 1.0, -9.0
         stats = {
-            "no_speech": max((getattr(s, "no_speech_prob", 0.0) for s in segs), default=1.0),
-            "logprob": min((getattr(s, "avg_logprob", -9.0) for s in segs), default=-9.0),
+            "no_speech": w_no_speech,
+            "logprob": w_logprob,
             "comp": max((getattr(s, "compression_ratio", 9.0) for s in segs), default=9.0),
             "speech_s": sum(max(0.0, getattr(s, "end", 0.0) - getattr(s, "start", 0.0))
                             for s in segs),
@@ -522,8 +538,7 @@ class VoiceLoop(threading.Thread):
 
         samplerate = 16000
         frame = int(samplerate * 0.5)   # 0.5 s capture chunks
-        window_s = 12.0                 # max utterance window so natural sentences
-                                        # are NOT chopped mid-word every 4 seconds
+        window_s = 8.0                  # cap utterance window so CPU STT never lags far behind real time
         noise_floor = 0.0030
         threshold = 0.0050
         keep = max(1, int(window_s / 0.5))
@@ -538,6 +553,7 @@ class VoiceLoop(threading.Thread):
         speech: list = []               # accumulates CURRENT utterance (raw chunks)
         quiet = 0                       # consecutive below-threshold chunks
         endpoint = False                # True when utterance is complete
+        was_speaking = False
         while True:
             try:
                 chunk = stream.read(timeout=1.0) if use_stream else _capture(sd, np, samplerate, frame)
@@ -546,8 +562,18 @@ class VoiceLoop(threading.Thread):
                 energy = float(np.abs(chunk).mean())
                 # If speaking: allow barge-in on loud speech and skip self-echo
                 if _tts_lock.locked():
+                    was_speaking = True
                     if use_stream and energy > 0.025:
                         stop_speaking()
+                    speech.clear()
+                    quiet = 0
+                    endpoint = False
+                    continue
+                if was_speaking:
+                    was_speaking = False
+                    if use_stream:
+                        stream.flush()
+                    buf.clear()
                     speech.clear()
                     quiet = 0
                     endpoint = False
@@ -615,23 +641,27 @@ class VoiceLoop(threading.Thread):
                 print(f"[voice-debug] transcribe {len(audio)/samplerate:.1f}s "
                       f"({len(audio)} samples) snr={snr:.1f}dB", flush=True)
                 text, st = self._stt(audio)
+                if use_stream:
+                    stream.trim(max_items=2)
+                # Fast deterministic phonetic cleanup before wake check so noisy
+                # wake hits ("Are we open youtube?") aren't dropped unnecessarily.
+                cleaned_preview = _structuralize_transcript(text, use_llm=False) if text else ""
+                wake_hit_preview = bool(cleaned_preview and self._match_wake(cleaned_preview.lower()))
+                max_no_speech = 0.80 if wake_hit_preview else 0.72
+                min_logprob = -1.35 if wake_hit_preview else -1.05
                 # --- combined noise/hallucination rejection -----------------
-                # This mic only delivers ~7 dB SNR, so Whisper will happily
-                # invent fluent sentences from room rumble. We now require
-                # BOTH a plausible SNR and Whisper's own confidence to agree
-                # before Aarvi treats anything as something it "heard".
                 reason = None
                 if snr < 5.5:
                     reason = f"low-SNR {snr:.1f}dB"
-                elif st["no_speech"] > 0.55:
+                elif st["no_speech"] > max_no_speech:
                     reason = f"no-speech {st['no_speech']:.2f}"
-                elif st["logprob"] < -1.05:
+                elif st["logprob"] < min_logprob:
                     reason = f"low-logprob {st['logprob']:.2f}"
                 elif st["comp"] > 2.40:
                     reason = f"repetitive {st['comp']:.2f}"
                 elif st["speech_s"] < 0.35:
                     reason = f"too-short {st['speech_s']:.2f}s"
-                elif not self._is_real_speech(text):
+                elif not self._is_real_speech(cleaned_preview or text):
                     reason = "implausible"
                 if reason:
                     print(f"[voice-debug] REJECTED ({reason}): {text!r}", flush=True)
@@ -663,12 +693,7 @@ class VoiceLoop(threading.Thread):
                 if not hit and not followup:
                     continue
                 if hit:
-                    exact = hit["word"] in low
-                    if exact:
-                        before, after = low.split(hit["word"], 1)
-                        cmd = after.strip(" ,.!?") or before.strip(" ,.!?")
-                    else:
-                        cmd = hit["cmd_from_text"](low)
+                    cmd = hit["cmd_from_text"](low)
                 else:
                     cmd = low.strip(" ,.!?")   # conversation-mode follow-up
                     if self._is_ambient_chatter(cmd):
@@ -857,16 +882,23 @@ class VoiceLoop(threading.Thread):
     @staticmethod
     def _match_wake(low: str):
         import difflib
+        import re
         for w in sorted(config.WAKE_WORDS, key=len, reverse=True):
-            if w in low:
-                return {"word": w, "cmd_from_text": lambda t: ""}
+            m = re.search(rf"(?<!\w){re.escape(w)}(?!\w)", low)
+            if m:
+                def _exact_cmd(t, start=m.start(), end=m.end()):
+                    before = t[:start].strip(" ,.!?")
+                    after = t[end:].strip(" ,.!?")
+                    return after or before
+                return {"word": w, "cmd_from_text": _exact_cmd}
         words = low.replace(",", " ").split()
         for w in sorted(config.WAKE_WORDS, key=len, reverse=True):
             key = w.split()[-1]
             for tw in words:
-                if difflib.SequenceMatcher(None, key, tw).ratio() >= 0.75:
-                    def _cmd_from_text(t, matched=tw):
-                        cmd = t.replace(matched, "", 1)
+                clean_tw = tw.strip(".,!?'\"")
+                if clean_tw and difflib.SequenceMatcher(None, key, clean_tw).ratio() >= 0.75:
+                    def _cmd_from_text(t, matched=clean_tw):
+                        cmd = re.sub(rf"(?<!\w){re.escape(matched)}(?!\w)", "", t, count=1)
                         for prefix in ("hey", "ok", "okay", "hi", "please"):
                             if cmd.strip().startswith(prefix + " "):
                                 cmd = cmd.strip()[len(prefix):]
@@ -955,14 +987,23 @@ class VoiceLoop(threading.Thread):
         return np.concatenate(buf).flatten() if buf else np.array([])
 
     def _record_command(self, sd, np, samplerate, stream=None) -> str:
-        audio = self._record_command_audio(sd, np, samplerate, stream=stream, max_s=20.0)
+        import time
+        deadline = time.time() + 1.5
+        while _tts_lock.locked() and time.time() < deadline:
+            time.sleep(0.05)
+        if stream is not None:
+            stream.flush()
+        audio = self._record_command_audio(sd, np, samplerate, stream=stream, max_s=15.0)
         if audio.size == 0:
             return ""
         if self._snr_db(audio) < 5.5 or not self._has_speech(audio):
             return ""
         text, st = self._stt(audio)
-        if st["no_speech"] > 0.55 or st["logprob"] < -1.05 or st["speech_s"] < 0.35:
+        if stream is not None:
+            stream.trim(max_items=2)
+        if st["no_speech"] > 0.72 or st["logprob"] < -1.05 or st["speech_s"] < 0.35:
             return ""
+        text = _structuralize_transcript(text)
         return text if self._is_real_speech(text) else ""
 
 

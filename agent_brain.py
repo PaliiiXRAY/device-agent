@@ -36,7 +36,7 @@ Rules:
   request is still fragmentary, nonsensical, or ambiguous, DO NOT guess by opening
   random sites or saving random notes — ask ONE short clarifying question ending
   with '?'.
-- Mentions of a time/frequency ("every day", "tomorrow at 9") => use memory_add_reminder.
+- Mentions of a specific future time/frequency ("every day at 8", "tomorrow at 9", "remind me to ...") => use memory_add_reminder. Do NOT treat a simple "wake up" / "are you there" greeting without a time as a reminder.
   Current local time: {now}.
 - Things to do later => memory_add_task. Facts worth keeping => memory_remember.
 - HIGH/CRITICAL risk tools pause for human approval; if a tool returns
@@ -258,6 +258,9 @@ def _fast_path(user_command: str) -> str | None:
     if low in ("what is today's date", "what's the date", "whats the date",
                "today's date", "current date", "date"):
         return datetime.now().strftime("Today is %A, %d %B %Y.")
+    if low in ("wake up", "hey wake up", "are you up", "are you awake",
+               "are you there", "are you listening", "you up", "hello", "hi", "hey"):
+        return "I'm awake and listening. What would you like me to do?"
     return None
 
 

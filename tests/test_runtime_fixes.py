@@ -419,3 +419,31 @@ def test_speaker_id_enrollment_and_chatter_filter(tmp_path, monkeypatch):
     assert hit and hit["Name"] == "Spotify"
 
 
+def test_url_normalization_wake_matching_and_ring_trim():
+    from skills import web
+    import voice_service
+    import numpy as np
+
+    # Bare domains auto-prefix https:// while unsafe schemes still raise
+    assert web._validate_http_url("youtube.com") == "https://youtube.com"
+    assert web._validate_http_url("github.com/PaliiiXRAY") == "https://github.com/PaliiiXRAY"
+
+    # Wake-word ping doesn't schedule a daily alarm
+    assert "awake and listening" in (agent_brain._fast_path("wake up") or "").lower()
+    assert agent_brain._fast_path("remind me to wake up at 7 am") is None
+
+    # Exact & fuzzy wake-word extraction
+    hit_exact = voice_service.VoiceLoop._match_wake("hey aarvi, open youtube.com")
+    assert hit_exact and hit_exact["cmd_from_text"]("hey aarvi, open youtube.com") == "open youtube.com"
+    hit_fuzzy = voice_service.VoiceLoop._match_wake("hey aarvie open spotify")
+    assert hit_fuzzy and hit_fuzzy["cmd_from_text"]("hey aarvie open spotify") == "open spotify"
+
+    # Ring buffer trim keeps only the newest chunks so STT latency doesn't snowball
+    rs = voice_service._RingAudioStream(sd=None, np=np, samplerate=16000, chunk_s=0.5)
+    for i in range(8):
+        rs.q.put(np.full(10, float(i), dtype=np.float32))
+    rs.trim(max_items=2)
+    assert rs.q.qsize() == 2
+    assert float(rs.q.get()[0]) == 6.0 and float(rs.q.get()[0]) == 7.0
+
+
