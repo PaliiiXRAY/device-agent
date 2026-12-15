@@ -1,200 +1,309 @@
 # Aarvi — Master Device Assistant Architecture & Design Spec
 
 **Date:** 2026-12-16  
-**Status:** Draft (pending user approval)  
-**Scope:** Phase 1 (Laptop Core, Voice & Interruptibility, Antigravity-Style Playbook Skills, Hardened ADB) + Phase 2 (Approach C Lightweight Android Companion App)
+**Status:** Revised (Build-Ready, pending final "GO")  
+**Scope:** Phase 1 (Laptop Core, Local Wake/VAD Voice, Real Cancellation, Playbook Skills, Hardened ADB) + Phase 2 (Approach C Lightweight Android Companion App)  
+**Build Order:** Incremental demoable slices (`S0` → `S6`, laptop-first, gated by §13 Acceptance Criteria)
 
 ---
 
 ## 1. Intent & Why
 
-Turn the existing `device-agent` codebase into **Aarvi**—an always-on, interruptible, cross-device personal assistant spanning a Windows laptop and an Android phone. Instead of acting like a fragile single-turn script driven by a slow local 3B model, Aarvi combines a **$0 hybrid brain** (Groq Cloud primary + tuned RTX 3050 Ollama fallback), **playbook-driven modular skills** (inspired by Antigravity skills), **closed-loop action verification**, and a **unified laptop + Android execution layer**.
+Turn the existing `device-agent` codebase into **Aarvi**—an always-on, interruptible, cross-device personal assistant spanning a Windows laptop and an Android phone. Instead of acting like a fragile single-turn script driven by a slow local 3B model, Aarvi combines a **$0 hybrid brain** (config-driven Groq Cloud primary + tuned RTX 3050 Ollama fallback), **100% local wake/VAD** (ambient audio never leaves the laptop), **playbook-driven modular skills**, **closed-loop post-action verification**, and a **unified `PhoneBridge` execution layer** (`AdbBridge` in Phase 1, `CompanionBridge` in Phase 2).
 
 ---
 
 ## 2. Goals, Non-Goals, Anti-Goals & Constraints
 
 ### Goals
-1. **Reliable Voice & True Interruptibility:** Wake naturally on `"Hey Aarvi"` / `"Come on Aarvi"` (plus `"RV"` phonetic catch), capture full multi-clause thoughts without chopping mid-sentence, filter out ambient/non-directed room speech, and halt immediately on `"Stop"`.
-2. **$0 Fast & Capable Brain:** Use the configured Groq free tier for fast Whisper STT and strong tool-calling inference, with tuned local Ollama on the laptop GPU as automatic offline/rate-limit fallback and deterministic 0-ms fast-paths for routine actions.
-3. **Master-Level Laptop & Messaging Skills:** Reliable Contacts, WhatsApp, Email, File/Document handling, Media/Window control, Browser automation, and scheduled/event-driven workflows—with post-action verification.
-4. **Unified Android Integration (Two Phases):** Harden ADB control immediately (Phase 1), then layer a tiny (~5–15 MB) native Kotlin Android companion app on top of the same device-bridge interface (Phase 2) so phone control survives Wi-Fi/ADB resets and works remotely.
+1. **Private, Reliable Voice & True Interruptibility:** Local VAD + local wake word (`"Hey Aarvi"` / `"Come on Aarvi"`), cloud STT only *after* wake fires, automatic Bluetooth/USB mic hot-swapping, and real cooperative cancellation (`"Stop"` → silence & abort < 250 ms).
+2. **Resilient $0 Hybrid Brain:** Config-driven model aliases (`models.yaml`) discovered at startup from Groq `/models` and Ollama `/api/tags`, rate-limit circuit breaker (429 backoff → alias fallback → local Ollama on RTX 3050), plus 0-ms deterministic fast-paths.
+3. **Master-Level Laptop & Messaging Skills:** Playbook-backed Contacts, WhatsApp (1:1 + groups), Email (Gmail + Outlook), Files/Docs, Media/Windows control, and workflows—each with explicit confirmation, idempotency, and post-action verification.
+4. **Unified Android Integration (`PhoneBridge`):** Harden ADB first (S4), then swap in a ~5–15 MB native Kotlin Android companion app behind the same `PhoneBridge` interface (S5–S6) with GitHub Actions JDK 17 CI builds.
 
 ### Non-Goals
 - Running 8B–70B models locally on 4 GB VRAM via CPU spilling or AirLLM.
-- Replacing Windows Shell/Explorer or rooting/MDM-locking the Android phone.
-- Bypassing platform anti-bot checks, CAPTCHAs, or 2FA prompts automatically.
+- Streaming always-on room/ambient audio to any cloud API.
+- Replacing Windows Explorer or rooting/MDM-locking the Android phone.
+- Bypassing platform anti-bot checks, CAPTCHAs, or 2FA prompts.
 
 ### Anti-Goals (Failure Modes to Prevent)
-- **Never** send WhatsApp messages, emails, SMS, or delete files silently without explicit user confirmation/approval.
-- **Never** let `"Stop"` only clear a chat timer while a background loop keeps clicking or speaking.
-- **Never** overload local/small models with 80–100 raw tools at once or silently drop core tools like `memory_add_reminder` due to naive list truncation.
-- **Never** commit secrets (`.env`, `data/.master.key`, `data/vault.json`) or leak API keys (`gsk_`, `AIza`, `sk-`) into logs, memory, or LLM context.
+- **Never** send WhatsApp messages, emails, SMS, or delete files silently without explicit user confirmation + idempotency deduplication.
+- **Never** let `"Stop"` only clear a timer while TTS or background tool loops keep running.
+- **Never** hardcode Groq/Ollama model IDs in Python code or flood small/local LLMs with >12 tools or drop core tools via naive truncation.
+- **Never** commit secrets (`.env`, `data/.master.key`, `data/vault.json`, Android keystore) or leak API keys (`gsk_`, `AIza`, `sk-`) into logs, memory, or LLM context.
 
 ### Environment & Hardware Constraints
-- **Host OS:** Windows 11 (`c:\Users\palla\.zcode\workspace\default\device-agent`).
+- **Host OS:** Windows 11 (`c:\Users\palla\.zcode\workspace\default\device-agent`, Python 3.13.3).
 - **GPU / RAM:** NVIDIA GeForce RTX 3050 Laptop GPU (**4 GB VRAM**, ~3.6 GB free under desktop load) + **16 GB system RAM**.
-- **Pre-installed Local Assets:** `adb.exe` (`C:\Apps\platform-tools\adb.exe`, v36.0.0), WhatsApp Desktop (`WhatsApp.Root.exe`), Ollama (`llama3.2:3b`, `qwen3.5:4b`).
-- **Microphone Acoustic Limit:** Built-in DMIC array measures ~7 dB SNR (`docs/MIC-INVESTIGATION.md`); cloud Whisper + auto-switching to Bluetooth/USB headsets when connected are essential.
-- **Zero Paid API Budget:** Must operate at `$0` using Groq Free Tier (`GROQ_API_KEY` in gitignored `.env`) + local Ollama fallback.
+- **Pre-installed Assets:** `adb.exe` (`C:\Apps\platform-tools\adb.exe`, v36.0.0), WhatsApp Desktop (`WhatsApp.Root.exe`), Ollama (`llama3.2:3b`, `qwen3.5:4b`).
+- **System Java:** JDK 25 on host (incompatible with Android Gradle Plugin 8.x, which requires JDK 17/21 → Android APK builds run in GitHub Actions pinned to JDK 17 + Android SDK).
+- **Mic Acoustic Limit:** Built-in DMIC measures ~7 dB SNR (`docs/MIC-INVESTIGATION.md`); hot-swapping to Bluetooth/USB headsets + Groq `whisper-large-v3-turbo` post-wake solves accuracy.
 
 ---
 
-## 3. Approaches Considered & Chosen Path
+## 3. Architecture Overview & Chosen Path
 
-| Approach | Summary | Trade-offs | Decision |
-|---|---|---|---|
-| **A. Laptop + Skills + Hardened ADB Only** | Keep all phone access strictly over `adb.exe` | Fastest to ship; breaks when Android Wireless Debugging resets or away from home Wi-Fi | Included as **Phase 1** |
-| **B. Approach A + `openWakeWord` Engine** | Replace Whisper wake polling with custom trained `"Aarvi"` neural wake model | Lower idle CPU, fewer false triggers; requires custom wake-word dataset/tuning upfront | Deferred (optional add-on later) |
-| **C. Laptop Core + Lightweight Android Companion App** | Phase 1 laptop core + ~5–15 MB Kotlin Android bridge over WebSocket/Tailscale | Best cross-device experience (SMS, Contacts, live notifications, remote voice); requires building a small Android APK | **Selected** (Phased: Core/ADB in Phase 1, Companion APK in Phase 2) |
+**Approach C in incremental slices (`S0`–`S6`):** Build and verify the laptop core, voice/cancellation, safety router, skills, and hardened ADB first (`S0`–`S4`), then add the lightweight Kotlin Android companion app behind `PhoneBridge` (`S5`–`S6`).
 
 ---
 
-## 4. Phase 1 Architecture — Laptop Core, Voice, Playbook Skills & Hardened ADB
+## 4. Model Registry, Provider Abstraction & Rate-Limit Circuit Breaker
 
-### 4.1 Hybrid 3-Tier Brain & RTX 3050 Local Tuning
-Files touched: `config.py`, `agent_brain.py`, `guard.py`, `runner.py`.
+Files: `models.yaml` (new), `config.py`, `agent_brain.py`, `guard.py`, `runner.py`.
 
-1. **Tier 1 — 0-ms Deterministic Fast-Path (`agent_brain._fast_path`):**
-   - Handles instant intents with zero LLM latency: `"stop"` / `"cancel"` / `"shut up"`, `"approve"` / `"deny"`, time/date, volume (`"volume 40"`, `"mute"`), `"open <known app>"`, and saved zero-token macros.
-2. **Tier 2 — Groq Primary Brain (Fixing Stale Model IDs):**
-   - Live query of the active Groq account shows `llama-3.3-70b-versatile` and `llama-3.1-8b-instant` are **not** present on the endpoint; available models include `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`, and `whisper-large-v3-turbo`.
-   - **Routing rule:**
-     - `GROQ_FAST_MODEL` (default `openai/gpt-oss-20b`): transcript structuralizer, ambient-vs-directed intent gate, short/single-intent commands, and planning.
-     - `GROQ_MODEL` (default `openai/gpt-oss-120b`, configurable in `.env`): multi-step reasoning, tool chaining, and recovery.
-3. **Tier 3 — Tuned Local Ollama Fallback (4 GB RTX 3050):**
-   - Triggered automatically when offline or if Groq returns `429` / network error.
-   - Use a non-thinking ~2–2.5 GB model (`llama3.2:3b` or `qwen2.5:3b`—never `qwen3.5:4b` thinking mode in real-time voice) so weights + KV cache stay 100% inside the 4 GB VRAM without CPU spill.
-   - Pass explicit Ollama runtime options on local calls: `num_ctx=4096` (prevents 32k/128k default KV allocation) and document/export `OLLAMA_FLASH_ATTENTION=1` + `OLLAMA_KV_CACHE_TYPE=q8_0` in startup/setup docs.
-   - `runner.py` performs a non-fatal Ollama health check at startup and surfaces status to `/health` and the HUD.
-4. **Secret Redaction Update (`guard.py`):**
-   - Add Groq key pattern `r"gsk_[A-Za-z0-9]{20,}"` to `guard._PATTERNS` so Groq keys are always redacted from logs, memory, and tool outputs.
+### 4.1 Config-Driven Model Aliases (`models.yaml`)
+No model ID is hardcoded in application logic. `models.yaml` maps logical aliases (`stt`, `fast`, `reasoning`) to ordered candidate lists:
 
-### 4.2 Voice Pipeline, Wake Words, Smart Gating & Real `"Stop"`
-Files touched: `voice_service.py`, `agent_brain.py`, `permissions.py`, `skills/browser.py`, `desktop_controller.py`.
+```yaml
+aliases:
+  stt:
+    - whisper-large-v3-turbo
+    - local:faster-whisper-small
+  fast:                       # ~90% of turns: intent/routing, simple tool calls
+    - openai/gpt-oss-20b
+    - llama-3.1-8b-instant
+    - ollama:llama3.2:3b
+  reasoning:                  # multi-step planning & recovery only
+    - openai/gpt-oss-120b
+    - qwen/qwen3.8-27b
+    - llama-3.3-70b-versatile
+    - ollama:llama3.2:3b
 
-1. **Identity & Wake Words:**
-   - Default `ASSISTANT_NAME=aarvi`; default `WAKE_WORDS` includes `aarvi`, `hey aarvi`, `come on aarvi`, `ok aarvi`, `aarbi`, `hey aarbi`, `rv`, `hey rv`, `come on rv`.
-   - Keep `_structuralize_transcript` phonetic normalization mapping `"rv"` / `"are we"` / `"our v"` / `"arvi"` cleanly to `aarvi`.
-2. **Real `"Stop"` & Cooperative Cancellation:**
-   - Introduce a lightweight cancellation registry (`CancellationToken` / `threading.Event` per active run) in `agent_brain.py`:
-     - When the user says `"stop"`, `"aarvi stop"`, `"cancel"`, or `"shut up"` (via voice, HUD, or `/agent/stop` API):
-       1. `voice_service.stop_speaking()` cuts TTS playback immediately.
-       2. The active run's cancel event is set immediately (`agent_brain.cancel_active()`).
-       3. `agent_brain.run_agent` checks the cancel event before every LLM call, before every tool call, and inside `permissions.request_approval()` polling (aborting pending approval cleanly as cancelled).
-       4. `voice_service` resets `_last_cmd = 0` (exits follow-up mode) and enters passive wake-only sleep without killing the process (`Ctrl+Shift+Q` remains emergency full-process exit).
-     - Speak a crisp confirmation only if not silenced (`"Stopped."` when a task was aborted; silent if TTS itself was interrupted by `"shut up"`).
-3. **Better Sentence Capture & Audio Device Hot-Preference:**
-   - Increase trailing silence endpoint from `quiet >= 2` (1.0 s) to `quiet >= 3` (1.5 s) and max utterance window from `8.0 s` to `12.0 s` so natural multi-clause commands aren't chopped mid-thought.
-   - Periodically re-check or refresh `_resolve_mic` when a capture error occurs or every N minutes when idle so plugging in USB/connecting Bluetooth earbuds switches automatically without restarting `runner.py`.
-   - Primary STT: Groq `whisper-large-v3-turbo` (`STT_PROVIDER=auto`); fallback: local `faster-whisper`.
-4. **Always-On Directed-Speech Intent Gate:**
-   - During the 20-second follow-up window (when no wake word was spoken in the new utterance), pass the transcript through a fast gate before `run_agent`:
-     - Fast rules reject obvious fragments/side remarks (`_is_ambient_chatter`).
-     - If uncertain (e.g., >3 words without a clear command verb or addressed to someone else), run a single zero-tool classification check on `GROQ_FAST_MODEL` (or local Ollama if offline) returning `DIRECTED` vs `AMBIENT` (`max_tokens=10`, ~150 ms). Only `DIRECTED` utterances trigger tools/speech.
+behavior:
+  health_check_on_startup: true
+  fallback_on: [timeout, 429, 5xx, malformed_json]
+```
 
-### 4.3 Antigravity-Style Playbook Skills & Fixed Tool Router
-Files touched: `tools_schema.py`, `skills/__init__.py`, `agent_brain.py`, plus new `skills/*.py` and `skills/*.md` files.
+* **Startup Discovery:** `runner.py` queries Groq `GET /openai/v1/models` and Ollama `GET /api/tags`, prunes unavailable candidates from the live alias chains, and logs active selections to `/health` and HUD.
+* **Provider Interface:** Single `complete(messages, tools, cancel_token)` abstraction with max 2 retries (exponential backoff), strict timeouts (`fast: 8s`, `reasoning: 20s`), and typed errors: `RATE_LIMITED`, `UNAVAILABLE`, `MALFORMED`, `TIMEOUT`.
+* **RTX 3050 Local Tuning:** Ollama calls explicitly pass `num_ctx=4096` (prevents 32k/128k KV allocation), and docs/startup configure `OLLAMA_FLASH_ATTENTION=1` + `OLLAMA_KV_CACHE_TYPE=q8_0`. Never use thinking models (`qwen3.5:4b`) in real-time voice fallback.
 
-1. **Fix Tool-Router Truncation Bug (`tools_schema.py`):**
-   - Current bug: `select_tools_for_command` places matched domain tools *before* `CORE_TOOLS` and slices `[:24]`. When `"leetcode"` triggers 17 DSA tools, `memory_add_reminder` (#8 in `CORE_TOOLS`) lands at index 25 and is silently dropped.
-   - **Fix:** Split `CORE_TOOLS` into:
-     - `PINNED_CORE_TOOLS` (~8 essential tools always included first: `memory_add_reminder`, `memory_add_task`, `memory_list_tasks`, `memory_recall`, `desktop_open_app`, `desktop_volume`, `contacts_lookup`, `web_search`).
-     - Matched domain tools next (filtered to triggered domain(s)).
-     - Remaining core tools if space remains, capped tightly at `max_tools=16` (lower token overhead = faster Groq & faster RTX 3050 Ollama).
-2. **Playbook Skills (`skills/<domain>.md` + `skills/<domain>.py`):**
-   - Extend `skills/__init__.py` so any skill module can optionally pair a concise Markdown playbook (`skills/<domain>.md`, <40 lines) describing:
-     - Preferred tool order (e.g., Contacts lookup → WhatsApp Desktop → ADB fallback).
-     - Required verification steps (e.g., confirm recipient + text before sending; read back UI/result to verify delivery).
-     - Edge-case recovery rules.
-   - When `select_tools_for_command` activates a domain, `agent_brain.py` injects *only that active domain's playbook* into the system prompt (progressive disclosure, keeping unused skills at 0 tokens).
-3. **Closed-Loop Verification & Self-Healing (`agent_brain.py`):**
-   - For state-changing UI/browser/mobile tools (`desktop_click_by_name`, `desktop_type`, `browser_click_text`, `mobile_tap_by_text`), playbooks instruct Aarvi to verify state change (e.g., `desktop_list_ui` / `mobile_read_screen_text` / `browser_scrape`) before claiming success, and retry via alternate path on mismatch.
-4. **New & Upgraded Phase 1 Skill Modules:**
-   - **`skills/contacts.py` + `contacts.md`:**
-     - New `contacts` table in `jarvis.db` (`id`, `name`, `aliases`, `phone`, `email`, `whatsapp_id`, `notes`, `updated_ts`).
-     - Tools: `contacts_add_or_update` (risk `low`), `contacts_lookup` (fuzzy match on name/alias, risk `read`), `contacts_import_csv` (risk `low`), `contacts_sync_adb` (reads Android contacts via `adb shell content query --uri content://com.android.contacts/data/phones`, risk `medium`).
-   - **`skills/whatsapp.py` + `whatsapp.md`:**
-     - Supports **both 1-on-1 contacts and WhatsApp group chats**.
-     - Resolves target via `contacts_lookup` first (normalizing local 10-digit numbers with default country code `+91` — *Smart Guardian call*). If not in contacts (e.g., a group chat name like `"College Friends"`), passes the exact target name to WhatsApp Desktop search.
-     - **Desktop path (preferred when PC is active):** Focuses installed WhatsApp Desktop (`WhatsApp.Root.exe`) via `pywinauto` UIA, searches the target contact/group in the chat search bar, selects the matching conversation, **verifies the active chat header matches the target**, and types/sends only after `high`-risk approval (confirming recipient/group + exact message text). For known 1-on-1 phone numbers, `whatsapp://send?phone=<E164>&text=<encoded>` may be used as a fast direct fallback.
-     - **Phone fallback (1-on-1):** Opens `https://wa.me/<E164>?text=...` via ADB intent + UIAutomator send tap.
-     - Tools: `whatsapp_send` (risk `high`), `whatsapp_read_recent` (reads recent WhatsApp notifications/desktop UI filtered through `guard.filter_untrusted`, risk `read`).
-   - **`skills/email.py` + `email.md`:**
-     - Supports **both Gmail and Outlook** (single or multi-account via optional `account` selector).
-     - **Two-mode design (covers both already-logged-in sessions and silent background summaries):**
-       1. *Already-logged-in laptop session (zero extra passwords):* Uses Aarvi's persistent authenticated Chromium profile (`data/browser-profile`, where the user signs into Gmail/Outlook once) or installed Outlook Desktop UIA (`pywinauto`) for reading and composing. Note: Aarvi's Playwright profile is separate from the user's main Chrome/Edge profile until signed in once or configured.
-       2. *Silent background mode (for scheduled briefings without opening windows):* Supports IMAP/SMTP credentials (e.g., Gmail App Password) and/or Outlook OAuth2 device-code tokens stored encrypted in `vault.py` (`data/vault.json`).
-     - Tools: `email_configure` (stores IMAP/SMTP or OAuth2 profile in vault, risk `medium`), `email_list_unread` (risk `read`, `guard.filter_untrusted`), `email_read` (risk `read`, `guard.filter_untrusted + redact`), `email_search` (risk `read`), `email_send` (risk `high` requiring approval).
-   - **`skills/files.py` + `files.md`:**
-     - Safe filesystem tools constrained to user directories (`Desktop`, `Documents`, `Downloads`, workspace, etc.; blocks `C:\Windows`, `Program Files`, and `.env` / `data/.master.key` / `data/vault.json`).
-     - Tools: `files_search` (glob/name search, risk `read`), `files_read` (reads `.txt`, `.md`, `.json`, `.csv`, `.log`, and `.pdf` via `pypdf`, risk `read`), `files_write` (risk `medium`), `files_move` (risk `medium`), `files_trash` (moves to Recycle Bin via `send2trash`, risk `high`), `files_organize_downloads` (groups by extension/date with preview, risk `medium`).
-   - **`skills/media.py`:**
-     - Tools: `media_control` (`play_pause`, `next`, `prev`, `stop` via media keyevents, risk `low`), `system_brightness` (WMI brightness get/set on laptop display, risk `low`), `system_lock_screen` (`LockWorkStation`, risk `medium`).
-   - **SQLite Concurrency Hygiene (`memory.py`):**
-     - Ensure `memory.py` acquires `_lock` on shared read/write helpers cleanly so voice, server, scheduler, and watchers never hit cross-thread lock races.
+### 4.2 Rate-Limit Circuit Breaker
+* **Token Bucket:** Tracks per-alias RPM/TPM; requests over budget wait `<= 3s` or short-circuit to the next alias.
+* **On `RATE_LIMITED` (HTTP 429):** Backoff `5s` → try next cloud alias in chain → if all cloud aliases exhausted, announce once (`"Switching to local mode"`) and run tuned Ollama with the reduced `<= 12` tool budget.
+* **Hysteresis Recovery:** Stay in local mode until **3 consecutive** periodic/probe cloud successes to prevent rapid flapping; switch back silently.
 
-### 4.4 Hardened ADB Bridge (Phase 1 Phone Control)
-Files touched: `mobile_controller.py`, `event_bus.py`.
-
-- **Auto-Discovery & Reconnect:** `ensure_connected()` checks `adb devices -l` first (picks active USB or already-connected Wi-Fi device automatically even when `ADB_HOST` is blank), then falls back to `adb connect <ADB_HOST>` if configured.
-- **New Phase 1 ADB Tools:**
-  - `mobile_call(number_or_contact)` (`am start -a android.intent.action.DIAL` or `CALL` after contacts lookup, risk `high`).
-  - `mobile_open_sms(number_or_contact, text)` (`am start -a android.intent.action.SENDTO -d smsto:...`, risk `high`).
-  - `mobile_list_devices()` (lists connected USB/Wi-Fi ADB devices + battery + foreground app, risk `read`).
-- **Event Bus Resilience:** `event_bus` tracks `adb_connected` transitions using the improved `ensure_connected()` / `adb devices` check so USB-connected phones work out of the box without hardcoding a static Wi-Fi IP.
+### 4.3 Tier 1 Deterministic Fast-Path & Secret Hygiene
+* `agent_brain._fast_path`: 0-ms, 0-LLM execution for `"stop"`, `"approve"`, `"deny"`, time/date, volume/mute, `"open <known app>"`, and saved macros.
+* `guard.py`: Add `r"gsk_[A-Za-z0-9]{20,}"` to `guard._PATTERNS` so Groq keys are stripped from all logs, DB rows, and LLM context.
 
 ---
 
-## 5. Phase 2 Architecture — Approach C Lightweight Android Companion App
+## 5. Voice Pipeline (100% Local Wake + VAD, Cloud Only After Wake)
 
-### 5.1 Goals, Footprint & Build Toolchain
-- Build a minimal native **Kotlin** Android app (`android-companion/`) targeting **Android 10+ (API 29+)**, **~5–15 MB APK**, containing **no local AI/ML models**.
-- All intelligence, memory, and skill orchestration remain on the laptop (`server.py` + `agent_brain.py`).
-- **Build Toolchain Plan (*Smart Guardian call*):** Because the laptop currently has JDK 25 and no Android SDK (`ANDROID_HOME` unset), include a **GitHub Actions CI workflow** (`.github/workflows/android-companion.yml` pinned to JDK 17 + Android SDK) to build debug/release APKs reliably in the cloud, plus optional local JDK 17 + Android SDK CLI setup instructions so the user's system Java 25 doesn't break Gradle/AGP 8.x.
-- Phase 1 and Phase 2 will be planned together in the implementation plan so the laptop WebSocket endpoint (`/mobile/ws`) and companion app ship cleanly as one cohesive system.
+Files: `voice_service.py`, `audio_prep.py`, `speaker_id.py`.
 
-### 5.2 Unified Phone Transport Adapter (`mobile_controller.py` + `server.py`)
-Refactor `mobile_controller.py` behind a clean transport boundary:
-- **Primary Transport (*Smart Guardian call*):** Persistent WebSocket (`/mobile/ws` on FastAPI `server.py`) connected from the Android Companion App exclusively over **home LAN or Tailscale** (`100.64.0.0/10`, WireGuard-encrypted mesh, zero public port-forwarding). Android `network_security_config.xml` restricts cleartext `ws://` strictly to RFC1918 LAN and Tailscale CGNAT ranges (or uses `wss://` if `tailscale serve` is enabled).
-- **Fallback Transport:** Existing `adb.exe` bridge (USB/Wi-Fi) if the companion app is disconnected.
-- Existing tool names (`mobile_read_notifications`, `mobile_tap_by_text`, `mobile_read_screen_text`, `mobile_open_app`, `contacts_sync_adb`, etc.) stay identical for `agent_brain`—they transparently route through the companion WebSocket when online.
+**Hard Privacy & Cost Rule:** Ambient room audio **never** leaves the laptop.
 
-### 5.3 Companion App Components (Android)
-1. **Foreground Bridge Service (`AarviBridgeService`):**
-   - Maintains authenticated WebSocket connection (`JARVIS_API_TOKEN` + per-device pairing secret exchanged via QR code or 6-digit code in the web dashboard) with exponential backoff + heartbeat.
-2. **Notification Listener (`NotificationListenerService`):**
-   - Streams incoming notifications in real time to laptop `/mobile/ws` (`event: "notification"`), enabling instant `event_bus` rules and smart voice announcements without polling `dumpsys`.
-3. **Accessibility Bridge (`AccessibilityService`):**
-   - Reads live UI node hierarchy and executes tap/type/scroll/back/home **without needing ADB Wireless Debugging** (survives phone reboots and works away from home).
-4. **Contacts, SMS & Dialer Integration:**
-   - Queries `ContactsContract` for instant sync to `jarvis.db`.
-   - After laptop-side `high`-risk approval, opens pre-filled Android SMS (`ACTION_SENDTO`) and Dialer (`ACTION_DIAL`) composers on the phone for final confirmation—avoiding dangerous `SEND_SMS`/`CALL_PHONE` runtime permissions and Android 13+ sideloaded "Restricted Settings" blocks.
-5. **Remote Voice Client ("Aarvi Anywhere"):**
-   - Quick Settings tile / home widget / push-to-talk button records speech → sends audio over WebSocket to laptop `/agent/voice` → laptop runs Groq Whisper + `agent_brain.run_agent` → sends text + optional TTS audio clip back to phone speaker/earbuds.
+```text
+Mic ─► Local Silero VAD ─► Local Wake Engine (openWakeWord / Porcupine "Hey Aarvi")
+                                  │ wake fired
+                                  ▼
+                      Capture until end-of-speech (VAD silence >= 1.2s, max 12s)
+                                  │
+                                  ▼
+                      STT: Groq whisper-large-v3-turbo ─(429/offline)─► local faster-whisper
+                                  │
+                                  ▼
+                      Fast-path / Intent Gate ─► Skill Router ─► Agent Brain
+```
 
-### 5.4 Security Model (Phase 2)
-- Server binds `127.0.0.1` by default; when enabling remote phone access over LAN/Tailscale (`SERVER_HOST=0.0.0.0` or Tailscale interface IP), `JARVIS_API_TOKEN` + per-device HMAC/bearer pairing token is **mandatory** (fail-closed startup refusal if `SERVER_HOST != 127.0.0.1` and `JARVIS_API_TOKEN` is empty).
-- Origin checks and `guard.filter_untrusted` + `guard.redact` apply to every message/notification payload arriving from the phone before entering LLM context.
-- Every sensitive phone action (`sms_draft`, `call_dial`, `whatsapp_send`) still goes through `permissions.request_approval` (approvable from dashboard, laptop voice, Telegram, or a push notification on the companion app).
+* **Wake Detection:** Local engine (`openWakeWord` custom `"Hey Aarvi"` model or Porcupine). Removes the brittle `"RV"` text regex hack that false-triggers on `"are we"` / `"RV"`. (During S1 bring-up before a custom `.onnx` wake phrase is finalized, local VAD + local `faster-whisper` wake-only buffer keeps audio 100% on-device until wake fires.)
+* **Half-Duplex & Barge-In (*Smart Guardian call*):**
+  * **Headset / earbuds active:** Full-duplex barge-in. Any speech onset (`VAD` active) immediately ducks/pauses TTS playback (`< 100 ms`) to listen; if `"stop"` / `"cancel"` is detected, abort finishes `< 250 ms` total; otherwise resumes or processes the new command.
+  * **Laptop speakers active (no headset):** Half-duplex by default (mic capture suspends during TTS so Aarvi doesn't wake herself, while `Win+Alt+M` / HUD Stop / `Ctrl+Shift+Q` remain instant hardware stops; optional loud near-field energy spike `> 0.03` triggers emergency pause). Avoids fragile custom Windows loopback AEC.
+* **Audio Device Hot-Swap:** Voice loop refreshes Windows audio endpoints (`_resolve_mic`) on Windows `MMDevice` change events and capture errors, automatically preferring newly connected Bluetooth earbuds/USB mics without restarting `runner.py`.
+* **Privacy & Controls:** Raw audio stays in RAM only and is discarded immediately after STT. Global mic mute toggle hotkey (`Win+Alt+M`) + visible HUD mic state indicator.
+* **Follow-Up Window:** Short 15–20 s follow-up window after a reply ending in `"?"` (or active confirmation prompt), gated locally before any cloud call.
 
 ---
 
-## 6. Verification & Testing Plan
+## 6. Cooperative Cancellation Architecture (`"Stop"` Is Real)
 
-- **Unit & Integration Tests (`pytest` under `tests/`):**
-  - Tool router tests proving `PINNED_CORE_TOOLS` (`memory_add_reminder`, etc.) are never evicted when domain keywords (`leetcode`, `whatsapp`, `email`, `files`) match.
-  - Cooperative cancellation tests proving `"stop"` / `cancel_active()` aborts `run_agent`, `permissions.request_approval`, and `voice_service.speak` within <200 ms.
-  - `guard.redact` tests for `gsk_` keys and untrusted email/notification injection filtering.
-  - Contacts, Email (mocked SMTP/IMAP), Files (path-jail & `send2trash` safety), and WhatsApp (mocked UIA/ADB) unit tests.
-  - Companion WebSocket auth/origin/fail-closed tests on `server.py`.
-- **Android Companion (Phase 2):** Kotlin unit tests for message protocol + manual verification on physical Android device over Wi-Fi and Tailscale.
+Files: `cancellation.py` (new), `voice_service.py`, `agent_brain.py`, `permissions.py`, `skills/browser.py`, `desktop_controller.py`, `mobile_controller.py`.
+
+Every active command turn receives a shared `CancellationToken`:
+
+```python
+class CancellationToken:
+    def cancel(self, reason: str = "user_stop"): ...
+    def throw_if_cancelled(self): ...
+    @property
+    def is_cancelled(self) -> bool: ...
+```
+
+| Component | Behavior on `cancel()` |
+|---|---|
+| **TTS Playback** | Stop `pygame`/SAPI audio stream immediately, flush queue (**< 250 ms** to silence) |
+| **LLM HTTP Requests** | Abort/close in-flight Groq/Ollama stream |
+| **Agent Loop & Skills** | Check `throw_if_cancelled()` before every LLM step, tool call, and retry; kill spawned subprocesses; abort active Playwright page actions |
+| **Desktop / Phone Bridge** | Halt input injection immediately — zero further taps, clicks, or keystrokes |
+| **Pending Confirmations** | Invalidate all pending approvals for the cancelled turn immediately |
+| **Background Loops / Macros** | Macro/rule runners check token on each iteration and exit cleanly |
+
+* **Pre-Flight Irreversibility Checkpoint:** Actions that cannot be undone once sent (WhatsApp submit, Email SMTP send) re-check `token.throw_if_cancelled()` immediately *before* the final submit call.
+* **Process Integrity:** `"Stop"` / `"Cancel"` / `"Shut up"` returns Aarvi to passive wake-only sleep; `Ctrl+Shift+Q` remains the emergency full-process kill switch.
 
 ---
 
-## 7. Left to the Builder
+## 7. Confirmation, Idempotency & Security Model
 
-The implementation plan and builder may decide:
-- Exact PDF extraction library (`pypdf` vs `pymupdf`) and `send2trash` package addition in `requirements.txt`.
-- Exact confidence/prompt phrasing for the `DIRECTED` vs `AMBIENT` intent gate.
-- Kotlin Gradle dependencies (e.g., OkHttp WebSocket + Kotlinx Serialization) and UI styling of the Android Companion settings screen.
+Files: `permissions.py`, `memory.py`, `tools_schema.py`.
+
+* **Risk Tiers (Enforced by Router, Immutable by LLM):**
+  * `read` / `low`: Auto-execute (`time`, `volume`, `open app`, `contacts_lookup`, `files_search`).
+  * `medium`: Voice/dashboard yes/no confirmation (one retry on mishear).
+  * `high` / `critical`: Voice/dashboard yes/no + spoken exact summary (e.g., *"Send WhatsApp to Rahul: 'I'll be 10 mins late'. Approve or deny?"*).
+* **Idempotency & Expiry:**
+  * Every side-effectful `high`/`medium` approval carries `idempotency_key` (e.g. `wa:<target>:<sha256_body>`) and `ttl_seconds` (`45s` voice / `120s` default).
+  * Deduplicated for **24 hours** in SQLite (`approvals` table): a double-heard `"yes yes"` or retry can **never** send the same message twice.
+  * Expired confirmations are marked `timeout` and never executed (`"Timed out — I didn't send it."`).
+* **SQLite Locking Hygiene (`memory.py`):** Protect both reads and writes consistently under `_lock` across threads (voice, server, scheduler, watchers).
+
+---
+
+## 8. Interface Contracts & Playbook Skills
+
+### 8.1 Tool Schema & Fixed Tiered Registry (`tools_schema.py`)
+* **Fix Truncation Bug:** `select_tools_for_command(command, max_tools=12)` builds the tool list in strict priority order:
+  1. `PINNED_CORE_TOOLS` (always present, never evicted): `memory_add_reminder`, `memory_add_task`, `memory_list_tasks`, `memory_recall`, `desktop_open_app`, `desktop_volume`, `contacts_lookup`.
+  2. Active-skill tools (only for matched domain triggers).
+  3. Relevance-ranked extra tools up to **`max_tools = 12`** total per LLM call.
+* **Schema Format:** Each tool declares `name`, `description`, `risk`, `params` (with `required`, `maxLen` bounds), and optional `verification` hook name.
+
+### 8.2 Skill Manifest & Playbooks (`skills/`)
+Each skill module pairs Python handlers (`skills/<domain>.py`) with a lightweight manifest (`skills/<domain>.yaml` or metadata dict) + concise Markdown playbook (`skills/<domain>.md`, <40 lines):
+
+```yaml
+name: whatsapp
+triggers: [send message, whatsapp, reply on whatsapp]
+tools: [whatsapp_send, whatsapp_read_recent]
+risk_defaults: { whatsapp_send: high, whatsapp_read_recent: read }
+verification: required
+fallback_path: adb   # desktop UIA -> ADB -> ask user
+```
+
+`agent_brain.py` injects *only* the active domain's playbook into the system prompt when triggered (progressive disclosure; 0 token overhead otherwise).
+
+### 8.3 Phase 1 Skill Inventory
+1. **Contacts (`skills/contacts.py` + `contacts.md`):**
+   - SQLite `contacts` table (`id`, `name`, `aliases`, `phone`, `email`, `whatsapp_id`, `notes`, `updated_ts`).
+   - Normalizes local 10-digit Indian numbers to `+91` by default (*Smart Guardian call*).
+   - Tools: `contacts_lookup`, `contacts_add_or_update`, `contacts_import_csv`, `contacts_sync_phone` (uses `PhoneBridge`).
+2. **WhatsApp (`skills/whatsapp.py` + `whatsapp.md`):**
+   - Supports **1:1 contacts and group chats**.
+   - **Desktop UIA (best-effort primary on PC):** Focuses `WhatsApp.Root.exe`, searches contact/group name, verifies active chat header matches target via `pywinauto` UIA, checks cancellation token + high-risk approval + idempotency key, sends, and verifies message bubble appears. Marked best-effort with selector health check (if a WhatsApp update breaks UIA, marks skill degraded and falls back to `PhoneBridge`).
+   - **Phone fallback (1:1):** `PhoneBridge` opens `https://wa.me/<E164>?text=...` + UIAutomator/Accessibility send tap.
+3. **Email (`skills/email.py` + `email.md`):**
+   - Supports **both Gmail and Outlook** (optional `account` selector).
+   - **Gmail:** Silent background IMAP/SMTP via App Password stored encrypted in `vault.py` (`data/vault.json`), with persistent Playwright Chromium (`mail.google.com`) fallback.
+   - **Outlook (*Smart Guardian call*):** Because Microsoft retired basic-password IMAP/SMTP and work/school tenants often block unverified OAuth apps, Outlook uses **already-logged-in Outlook Desktop UIA (`pywinauto` supporting Classic & New Outlook) + persistent Playwright Chromium (`outlook.live.com` / `outlook.office.com`)** as primary, with optional Graph/XOAUTH2 (`OUTLOOK_CLIENT_ID` in `.env`) if configured later.
+   - Tools: `email_configure`, `email_list_unread`, `email_read`, `email_search` (all read outputs filtered via `guard.filter_untrusted + redact`), `email_send` (`high` risk + idempotency).
+4. **Files & Docs (`skills/files.py` + `files.md`):**
+   - Path-jailed to user folders (`Desktop`, `Documents`, `Downloads`, workspace; blocks `C:\Windows`, `Program Files`, `.env`, `data/.master.key`, `data/vault.json`).
+   - Tools: `files_search`, `files_read` (`.txt`, `.md`, `.csv`, `.json`, `.log`, `.pdf`), `files_write`, `files_move`, `files_trash` (Recycle Bin via `send2trash`, `high` risk), `files_organize_downloads`.
+5. **Media & System (`skills/media.py`):**
+   - `media_control` (`play_pause`, `next`, `prev`), `system_brightness`, `system_lock_screen`.
+
+### 8.4 Unified `PhoneBridge` Interface & Phase 1 ADB Hardening
+Files: `mobile_controller.py`, `event_bus.py`.
+
+* **Abstraction:** Define `PhoneBridge` protocol (`get_state`, `read_notifications`, `read_screen_text`, `tap_by_text`, `tap_by_id`, `open_app`, `open_sms_composer`, `open_dialer`, `sync_contacts`, `wake_and_unlock`) with two implementations:
+  1. `AdbBridge` (Phase 1): Auto-discovers USB or Wi-Fi `adb devices -l`, supports `adb tcpip 5555` Wi-Fi setup, runs a `< 10s` reconnect watchdog (`adb start-server` + `adb connect`) when drops occur.
+  2. `CompanionBridge` (Phase 2): Routes identical calls over `/mobile/ws`. If the phone is locked during a UI action, `CompanionBridge` fails fast (`"Phone is locked — unlock to continue"`) or falls back to `AdbBridge.wake_and_unlock` only when ADB + `PHONE_PIN` are available.
+
+---
+
+## 9. Phase 2 Architecture — Approach C Lightweight Android Companion App
+
+### 9.1 Packaging & CI Build Toolchain
+* Native **Kotlin** app (`android-companion/`), Android 10+ (API 29+), **~5–15 MB APK**, zero embedded ML models.
+* **CI Pipeline (`.github/workflows/android-companion.yml`):** Builds APK under **JDK 17 + Android SDK** (avoiding host JDK 25 incompatibility); signing keystore stored exclusively in **GitHub Secrets**, never in repo.
+
+### 9.2 Laptop ↔ Android WebSocket Protocol (`/mobile/ws`)
+* **Network Scope:** Cleartext `ws://` permitted via `network_security_config.xml` **strictly** for RFC1918 LAN (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`) and Tailscale CGNAT (`100.64.0.0/10`); `wss://` via `tailscale serve` supported. Server refuses to bind non-loopback (`SERVER_HOST != 127.0.0.1`) without `JARVIS_API_TOKEN`.
+* **Auth & Pairing:** QR code / 6-digit pairing token on first connect → server issues rotatable session token stored in Android `EncryptedSharedPreferences` (Android Keystore-backed).
+* **Envelope:** `{ "id": "<uuid>", "type": "...", "payload": {...}, "ack_required": true }`.
+  * Message types: `ping`, `pong`, `notify_stream`, `ui_dump`, `tap_text`, `open_app`, `sms_compose`, `dial_open`, `contact_sync`, `voice_audio`, `voice_reply`, `approval_request`, `approval_response`, `ack`, `error`.
+  * `ack_required` messages expect `ack`/`error` within `5s` (1 retry, then surface failure).
+* **Remote Voice & Approvals (*Smart Guardian call*):**
+  * **Single transport (`/mobile/ws`):** Remote voice uses `voice_audio` over `/mobile/ws` (no separate `/agent/voice` endpoint). Laptop returns `voice_reply` (`{ "text": "...", "tts_mp3_b64": "..." }` via `edge-tts`, falling back to Android local `TextToSpeech` if offline).
+  * **Remote approvals:** When a phone turn triggers a `high`/`critical` action, `permissions.request_approval()` sends `approval_request` over `/mobile/ws` so the Android Companion shows a high-priority notification with **Approve / Deny** actions (plus voice/dashboard/Telegram).
+* **Reconnect:** Client exponential backoff (`1s → 2s → 4s → max 30s`); server treats `60s` missed heartbeat as disconnected and falls back to `AdbBridge` if USB/Wi-Fi ADB is present.
+
+### 9.3 Android Permission Matrix (Aligned with Pre-Filled SMS/Dialer Choice)
+
+| Capability | Permission / Mechanism | Notes |
+|---|---|---|
+| **Contacts sync** | `READ_CONTACTS` | Runtime prompt on first sync |
+| **SMS & Calls** | `ACTION_SENDTO` / `ACTION_DIAL` intents | Pre-fills composer after laptop approval and waits for final user tap (no fragile OEM Accessibility auto-tap on Dialer/Messages) |
+| **Live notifications** | `NotificationListenerService` | User enables once in Android Settings |
+| **UI tree & taps** | `AccessibilityService` | Replaces fragile wireless ADB |
+| **Always-on bridge** | Foreground service + `RECEIVE_BOOT_COMPLETED` | Requests Doze battery-optimization exemption |
+| **Remote voice** | `RECORD_AUDIO` | Push-to-talk / Quick Settings tile streams `voice_audio` over `/mobile/ws` |
+| **Token storage** | `EncryptedSharedPreferences` | Master key in Android Keystore |
+
+---
+
+## 10. Recovery & Degradation Matrix
+
+| Event | System Behavior |
+|---|---|
+| **Groq `429` / timeout** | Circuit breaker §4.2 → fallback alias → tuned Ollama (`<= 12` tools) + one-time spoken notice |
+| **Wi-Fi drop** | Phone skills queue/retry or fall back to USB `AdbBridge`; laptop stays operational locally |
+| **ADB disconnect** | Watchdog runs `adb start-server` + reconnects within `< 10s` |
+| **Laptop sleep/resume** | Re-initialize audio input stream + re-run model endpoint health check |
+| **Ollama OOM / missing model** | Verify `ollama list` at startup; fall back to cloud-only with HUD warning |
+| **WhatsApp Desktop UIA breaks** | Selector health check fails → mark desktop path degraded → offer ADB/phone path |
+| **`"Stop"` or approval timeout** | Token cancelled / approval expired → zero further actions, user notified |
+
+---
+
+## 11. Security & Secrets Hygiene (Slice S0)
+
+* Rotate exposed Groq API key in Groq Console; store new key only in gitignored `.env`.
+* Add `.github/workflows/ci.yml` running `pytest`, lint, and **`gitleaks`** secret scanning on PRs/pushes.
+* Use feature branches + PR flow instead of direct pushes to `main` once implementation begins.
+
+---
+
+## 12. Build Order (Demoable Slices)
+
+> **Gate:** No slice starts until the previous slice passes its verification criteria.
+
+| Slice | Scope | Demo Gate |
+|---|---|---|
+| **S0 — Hygiene** | Rotate Groq key, `gitleaks` + `pytest` CI workflow, branch protection/PR workflow | CI passes green with zero secret findings |
+| **S1 — Voice & Stop** | Local VAD + local wake (`"Hey Aarvi"`), Groq STT + local fallback, half-duplex + hot-swap, `CancellationToken` (`"Stop"`), fast-paths, `models.yaml` + circuit breaker | `"Hey Aarvi"` wakes; `"Stop"` halts TTS + task in `< 250 ms` |
+| **S2 — Router & Safety** | Fix `tools_schema.py` truncation (`PINNED_CORE_TOOLS`, `<= 12` budget), approval + 24h idempotency store, first E2E skill with verification | 100 randomized routing tests drop 0 core tools; double-`"yes"` sends once |
+| **S3 — Playbook Skills** | Contacts (`+91`), WhatsApp (Desktop UIA 1:1/group + fallback), Email (Gmail + Outlook hybrid), Files/Docs (`send2trash`), Media | Each skill passes 1 E2E test + post-action verification |
+| **S4 — ADB Hardening** | `PhoneBridge` (`AdbBridge`), `adb tcpip 5555` + `< 10s` reconnect watchdog, `mobile_dial` / `mobile_open_sms` / `contacts_sync_phone` | Phone reconnects `< 10s` after Wi-Fi toggle; notifications triage cleanly |
+| **S5 — Android Companion** | Kotlin app skeleton, `/mobile/ws`, QR/token pairing, NotificationListener, AccessibilityService, Contacts/SMS/Dialer intents, GitHub Actions JDK 17 APK build | APK installs on phone, pairs over LAN, opens SMS composer & streams notifications |
+| **S6 — Remote & Hardening** | Tailscale `ws://`/`wss://`, token rotation, Doze exemption UX, WAV replay CI suite | Remote voice command from phone executes laptop task over Tailscale |
+
+---
+
+## 13. Acceptance Criteria (Definition of Done)
+
+| # | Criterion | Target |
+|---|---|---|
+| 1 | `"Hey Aarvi, stop"` (headset barge-in) or Stop hotkey mid-TTS / mid-task | Silence & zero further tool steps in **< 250 ms** |
+| 2 | Wake → first response token | **< 800 ms** (Groq), **< 2.5 s** (tuned local Ollama) |
+| 3 | Wake detection @ 1 m (quiet room, WAV replay) | **>= 90%** recall |
+| 4 | False wakes on ambient TV/chatter | **< 1 / hour** |
+| 5 | Fast-path commands (volume / time / open app) | **< 50 ms**, 0 LLM calls |
+| 6 | Double-`"yes"` on pending confirmation | Exactly **1** execution (`idempotency_key`) |
+| 7 | Tool router across 100 randomized requests | **0** pinned core-tool drops (`<= 12` tools/turn) |
+| 8 | Groq `429` / offline | Seamless failover to Ollama + 1 spoken notice; auto-recovers after 3 successes |
+| 9 | ADB reconnect after Wi-Fi toggle | **< 10 s** |
+| 10 | Every S3 skill | 1 automated E2E/mocked test + post-action verification check |
+| 11 | Secrets hygiene | `gitleaks` CI clean; 0 `gsk_`/`sk-`/`AIza` strings in `data/` logs |
+
+---
+
+## 14. Left to the Builder
+
+- Exact PDF library (`pypdf` vs `pymupdf`) and `send2trash` dependency in `requirements.txt`.
+- Specific `openWakeWord` custom phrase training parameters vs local VAD+whisper transitional wake guard in S1.
+- Kotlin Gradle libraries (OkHttp WebSocket, Kotlinx Serialization, ZXing/MLKit QR scanner) and Android Companion UI layout.
