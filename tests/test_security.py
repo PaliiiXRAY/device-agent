@@ -98,6 +98,13 @@ def test_guard_extended_redaction_and_injection():
     assert "do not tell the user" not in clean.lower()
 
 
+def test_guard_redacts_groq_keys():
+    sample = "leaked key gsk_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890 in log"
+    red = guard.redact(sample)
+    assert "gsk_" not in red
+    assert "[REDACTED_GROQ_KEY]" in red
+
+
 def test_sandbox_strips_parent_env_secrets(monkeypatch):
     try:
         subprocess.run([sandbox.GXX, "--version"], capture_output=True, timeout=10)

@@ -15,6 +15,7 @@ _PATTERNS = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
      "[REDACTED_PRIVATE_KEY]"),
     (re.compile(r"\b(?:\d[ -]*?){13,16}\b"), "[REDACTED_CARD_NUMBER]"),
+    (re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b"), "[REDACTED_GROQ_KEY]"),
     (re.compile(r"(?i)(password|passwd|pwd|token|secret|api_key|apikey|phone_pin)\s*[=:]\s*\S+"),
      r"\1=[REDACTED]"),
     (re.compile(r"\b(?:Bearer\s+)[A-Za-z0-9._\-]{10,}"), "Bearer [REDACTED]"),
