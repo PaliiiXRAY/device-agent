@@ -545,3 +545,150 @@ def test_no_hardcoded_models_and_registry_resolution_in_voice_service(monkeypatc
 def test_voice_loop_vad_constants_12s_window_and_3_quiet_chunks():
     assert voice_service.VoiceLoop.WINDOW_S == 12.0
     assert voice_service.VoiceLoop.SILENCE_CHUNKS == 3
+
+
+def test_post_wake_commands_with_stop_or_cancel_are_not_hijacked_when_idle(monkeypatch):
+    # Real commands containing "stop" or "cancel" must dispatch when idle (not abort)
+    non_abort_cases = [
+        ("hey aarvi cancel my 3pm meeting", "cancel my 3pm meeting"),
+        ("hey aarvi stop spotify", "stop spotify"),
+        ("hey aarvi stop the timer", "stop the timer"),
+        ("hey aarvi where is the bus stop", "where is the bus stop"),
+    ]
+    for utterance, expected_cmd in non_abort_cases:
+        loop = voice_service.VoiceLoop()
+        stopped = []
+        dispatched = []
+        tok = cancellation.begin_run()
+        try:
+            monkeypatch.setattr(voice_service, "stop_speaking", lambda: stopped.append(True))
+            monkeypatch.setattr(voice_service, "speak", lambda txt: None)
+            monkeypatch.setattr(loop, "_has_speech", lambda a: True)
+            monkeypatch.setattr(loop, "_stt_groq", lambda a: None)
+            monkeypatch.setattr(
+                loop,
+                "_stt_local",
+                lambda a, u=utterance: (
+                    u,
+                    {"no_speech": 0.05, "logprob": -0.1, "comp": 1.0, "speech_s": 1.0, "backend": "local/small"},
+                ),
+            )
+            monkeypatch.setattr(loop, "_dispatch_agent", lambda cmd, buf, had_wake=True: dispatched.append(cmd))
+
+            res = loop._process_utterance(_speech_like_audio(1.0))
+            assert res == {"action": "dispatch", "cmd": expected_cmd}, f"{utterance!r} was hijacked: {res}"
+            assert dispatched == [expected_cmd]
+            assert stopped == []
+            assert tok.is_cancelled is False
+        finally:
+            cancellation.end_run(tok)
+
+    # Explicit abort phrases (and polite variants) when idle MUST still abort
+    for abort_utt in ("hey aarvi stop", "hey aarvi stop please", "hey aarvi please stop", "hey aarvi stop now"):
+        loop = voice_service.VoiceLoop()
+        stopped = []
+        dispatched = []
+        tok = cancellation.begin_run()
+        try:
+            monkeypatch.setattr(voice_service, "stop_speaking", lambda: stopped.append(True))
+            monkeypatch.setattr(voice_service, "speak", lambda txt: None)
+            monkeypatch.setattr(loop, "_has_speech", lambda a: True)
+            monkeypatch.setattr(loop, "_stt_groq", lambda a: None)
+            monkeypatch.setattr(
+                loop,
+                "_stt_local",
+                lambda a, u=abort_utt: (
+                    u,
+                    {"no_speech": 0.05, "logprob": -0.1, "comp": 1.0, "speech_s": 0.8, "backend": "local/small"},
+                ),
+            )
+            monkeypatch.setattr(loop, "_dispatch_agent", lambda cmd, buf, had_wake=True: dispatched.append(cmd))
+
+            res = loop._process_utterance(_speech_like_audio(1.0))
+            assert res == {"action": "stop"}
+            assert tok.is_cancelled is True
+            assert stopped == [True]
+            assert dispatched == []
+        finally:
+            cancellation.end_run(tok)
+
+
+def test_hot_swap_stream_recovery_retries_after_transient_failure(monkeypatch):
+    loop = voice_service.VoiceLoop()
+    barge_in_starts = []
+    monkeypatch.setattr(loop, "_start_barge_in", lambda: barge_in_starts.append(True))
+    monkeypatch.setattr(loop, "refresh_mic_if_changed", lambda sd, reinit=False: True)
+
+    start_outcomes = [False, False, True]
+    stop_calls = []
+
+    class _FakeStream:
+        def __init__(self):
+            self.active = False
+
+        def start(self):
+            ok = start_outcomes.pop(0)
+            self.active = ok
+            return ok
+
+        def stop(self):
+            stop_calls.append(True)
+            self.active = False
+
+    stream = _FakeStream()
+    use_stream = True
+    last_check = 0.0
+
+    # 1. Hot-swap hits transient stream.start() failure -> drops to False and starts barge-in fallback once
+    loop._mic_dirty.set()
+    use_stream, last_check = loop._recover_or_refresh_stream(None, stream, use_stream, 10.0, last_check)
+    assert use_stream is False
+    assert loop._using_stream is False
+    assert len(barge_in_starts) == 1
+
+    # 2. Periodic check while use_stream is False retries stream.start(), fails again, does NOT spawn 2nd barge-in
+    use_stream, last_check = loop._recover_or_refresh_stream(None, stream, use_stream, 16.0, last_check)
+    assert use_stream is False
+    assert len(barge_in_starts) == 1
+
+    # 3. Device change recovers stream.start() -> restores use_stream=True!
+    loop._mic_dirty.set()
+    use_stream, last_check = loop._recover_or_refresh_stream(None, stream, use_stream, 18.0, last_check)
+    assert use_stream is True
+    assert loop._using_stream is True
+    assert len(barge_in_starts) == 1
+
+
+def test_refresh_mic_if_changed_reinits_under_mic_lock_and_probes_once(monkeypatch):
+    lock_states = []
+    select_calls = []
+
+    orig_select = voice_service._select_mic_candidate
+
+    def spy_select(sd):
+        select_calls.append(voice_service._mic_lock.locked())
+        return orig_select(sd)
+
+    monkeypatch.setattr(voice_service, "_select_mic_candidate", spy_select)
+
+    class _LockedSD:
+        def _terminate(self):
+            lock_states.append(("terminate", voice_service._mic_lock.locked()))
+
+        def _initialize(self):
+            lock_states.append(("initialize", voice_service._mic_lock.locked()))
+
+        def query_hostapis(self):
+            return [{"name": "Windows WASAPI", "default_input_device": 0}]
+
+        def query_devices(self, idx=None):
+            devs = [
+                {"name": "Headset (Noise Buds VS102)", "max_input_channels": 1, "hostapi": 0, "default_samplerate": 16000},
+            ]
+            return devs[idx] if idx is not None else devs
+
+    loop = voice_service.VoiceLoop()
+    assert loop.refresh_mic_if_changed(_LockedSD(), reinit=True) is True
+    assert lock_states == [("terminate", True), ("initialize", True)]
+    assert select_calls == [True]  # probed strictly once under _mic_lock
+

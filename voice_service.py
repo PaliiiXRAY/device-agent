@@ -105,13 +105,12 @@ def _select_mic_candidate(sd) -> tuple[int | None, int, int, str, str, bool]:
     return device, native_sr, channels, api, full_name, _is_external_mic_name(full_name)
 
 
-def _resolve_mic(sd, force: bool = False):
-    """Pick the best capture endpoint: prefer connected external mics
-    (Bluetooth headset/earbuds/USB), then WASAPI 'Microphone Array', then
-    the system default input."""
-    if not force and _mic_cfg["device"] != "__unset__":
-        return
-    device, native_sr, channels, api, full_name, is_headset = _select_mic_candidate(sd)
+def _apply_mic_selection(
+    sd,
+    candidate: tuple[int | None, int, int, str, str, bool],
+) -> None:
+    """Update `_mic_cfg` from a selected endpoint tuple and log the change."""
+    device, native_sr, channels, api, full_name, is_headset = candidate
     _mic_cfg.update(
         device=device,
         native_sr=native_sr,
@@ -126,6 +125,15 @@ def _resolve_mic(sd, force: bool = False):
         disp = full_name[:42]
     mode = "headset/full-duplex" if is_headset else "speaker/half-duplex"
     print(f"[voice-debug] mic: {disp} @ {native_sr}Hz ch={channels} via {api} ({mode})", flush=True)
+
+
+def _resolve_mic(sd, force: bool = False):
+    """Pick the best capture endpoint: prefer connected external mics
+    (Bluetooth headset/earbuds/USB), then WASAPI 'Microphone Array', then
+    the system default input."""
+    if not force and _mic_cfg["device"] != "__unset__":
+        return
+    _apply_mic_selection(sd, _select_mic_candidate(sd))
 
 
 def _resample(x, sr_in, sr_out, np):
@@ -627,10 +635,15 @@ class VoiceLoop(threading.Thread):
     SILENCE_CHUNKS = 3
     _CONVERSATION_TIMEOUT = int(os.getenv("VOICE_FOLLOWUP_SECONDS", "20"))
     _ABORT_PHRASES = {"stop", "cancel", "shut up", "stop it", "cancel that", "abort", "halt"}
+    _EXACT_ABORT_PHRASES = _ABORT_PHRASES | {
+        "stop please", "please stop", "stop now",
+        "cancel please", "please cancel", "cancel now",
+        "stop talking", "stop speaking",
+    }
     _SLEEP_PHRASES = {
-        "thanks", "thank you", "that's all", "thats all",
-        "stop listening", "go to sleep", "sleep",
-        "bye", "goodbye", "done", "never mind", "nevermind",
+        "thanks", "thank you", "thanks a lot", "thank you very much",
+        "that's all", "thats all", "stop listening", "go to sleep", "sleep",
+        "bye", "goodbye", "okay bye", "ok bye", "done", "never mind", "nevermind",
     }
     _CONTROL_WORDS = {
         "stop", "cancel", "abort", "halt", "approve", "allow", "confirm", "deny", "reject",
@@ -647,6 +660,8 @@ class VoiceLoop(threading.Thread):
         self._recent_clips: list = []
         self.busy = False
         self._barge_in_pending = False
+        self._using_stream = False
+        self._barge_in_started = False
         self._mic_dirty = threading.Event()
         self._last_local_stt: tuple[tuple[int, float, float] | None, str, dict] | None = None
         self._last_cmd = 0.0
@@ -856,30 +871,76 @@ class VoiceLoop(threading.Thread):
         return 20.0 * _np.log10(hi / lo)
 
     def refresh_mic_if_changed(self, sd=None, *, reinit: bool = False) -> bool:
-        """Re-probe audio endpoints and refresh `_mic_cfg` when the active device changed."""
+        """Re-probe audio endpoints under `_mic_lock` and refresh `_mic_cfg` when changed."""
         if sd is None:
             import sounddevice as sd
-        if reinit and hasattr(sd, "_terminate") and hasattr(sd, "_initialize"):
-            try:
-                sd._terminate()
-                sd._initialize()
-            except Exception:
-                pass
-        device, native_sr, channels, _api, full_name, is_headset = _select_mic_candidate(sd)
-        cur = (
-            _mic_cfg.get("device"),
-            _mic_cfg.get("native_sr"),
-            _mic_cfg.get("channels"),
-            _mic_cfg.get("name"),
-            bool(_mic_cfg.get("is_headset", False)),
-        )
-        nxt = (device, native_sr, channels, full_name, is_headset)
-        if _mic_cfg["device"] != "__unset__" and cur == nxt:
-            return False
         with _mic_lock:
-            _resolve_mic(sd, force=True)
+            if reinit and hasattr(sd, "_terminate") and hasattr(sd, "_initialize"):
+                try:
+                    sd._terminate()
+                    sd._initialize()
+                except Exception:
+                    pass
+            cand = _select_mic_candidate(sd)
+            device, native_sr, channels, _api, full_name, is_headset = cand
+            cur = (
+                _mic_cfg.get("device"),
+                _mic_cfg.get("native_sr"),
+                _mic_cfg.get("channels"),
+                _mic_cfg.get("name"),
+                bool(_mic_cfg.get("is_headset", False)),
+            )
+            nxt = (device, native_sr, channels, full_name, is_headset)
+            if _mic_cfg["device"] != "__unset__" and cur == nxt:
+                return False
+            _apply_mic_selection(sd, cand)
         _emit_hud({"mic": full_name, "headset": is_headset})
         return True
+
+    def _ensure_barge_in_fallback(self) -> None:
+        """Start the fallback polling barge-in watcher once when streaming is inactive."""
+        if not self._barge_in_started:
+            self._barge_in_started = True
+            self._start_barge_in()
+
+    def _recover_or_refresh_stream(
+        self,
+        sd,
+        stream: _RingAudioStream,
+        use_stream: bool,
+        now: float,
+        last_mic_check: float,
+    ) -> tuple[bool, float]:
+        """Handle device hot-swap flags, stream errors, and periodic polling.
+
+        Always retries `stream.start()` when devices change or continuous streaming
+        is currently down, starting the fallback barge-in watcher once if needed.
+        """
+        dirty = self._mic_dirty.is_set()
+        stream_broken = use_stream and not stream.active
+        if dirty or stream_broken:
+            self._mic_dirty.clear()
+            if use_stream:
+                stream.stop()
+            self.refresh_mic_if_changed(sd, reinit=True)
+            use_stream = stream.start()
+            self._using_stream = use_stream
+            if not use_stream:
+                self._ensure_barge_in_fallback()
+            return use_stream, now
+
+        if now - last_mic_check >= 5.0:
+            changed = self.refresh_mic_if_changed(sd, reinit=False)
+            if changed or not use_stream:
+                if use_stream:
+                    stream.stop()
+                use_stream = stream.start()
+                self._using_stream = use_stream
+                if not use_stream:
+                    self._ensure_barge_in_fallback()
+            return use_stream, now
+
+        return use_stream, last_mic_check
 
     def _handle_tts_playback_chunk(self, chunk, energy: float, threshold: float = 0.005) -> bool:
         """Handle an audio chunk received while TTS is playing.
@@ -898,15 +959,23 @@ class VoiceLoop(threading.Thread):
             stop_speaking()
         return False
 
-    def _handle_abort_or_control(self, cmd: str, buf: list | None = None, *, allow_sleep: bool = True) -> str | None:
+    def _handle_abort_or_control(
+        self,
+        cmd: str,
+        buf: list | None = None,
+        *,
+        allow_sleep: bool = True,
+        allow_open_abort: bool = False,
+    ) -> str | None:
         """Handle immediate stop/cancel/shut-up and voice approval/sleep commands."""
         cl = " ".join((cmd or "").lower().strip(" .!?,").split())
         if not cl:
             return None
-        if (
-            cl in self._ABORT_PHRASES
-            or any(cl.startswith(p + " ") or cl.endswith(" " + p) for p in self._ABORT_PHRASES)
-        ):
+        is_abort = cl in self._EXACT_ABORT_PHRASES or (
+            allow_open_abort
+            and any(cl.startswith(p + " ") or cl.endswith(" " + p) for p in self._ABORT_PHRASES)
+        )
+        if is_abort:
             stop_speaking()
             cancellation.cancel_active("user_stop")
             self._last_cmd = 0.0
@@ -915,10 +984,7 @@ class VoiceLoop(threading.Thread):
                 buf.clear()
             _emit_hud({"status": "cancelled", "says": "Stopped."})
             return "stop"
-        if allow_sleep and (
-            cl in self._SLEEP_PHRASES
-            or any(cl.startswith(p + " ") or cl.endswith(" " + p) for p in self._SLEEP_PHRASES)
-        ):
+        if allow_sleep and cl in self._SLEEP_PHRASES:
             if self.busy or any(p in cl for p in ("never mind", "nevermind", "stop listening")):
                 stop_speaking()
                 cancellation.cancel_active("user_stop")
@@ -993,7 +1059,9 @@ class VoiceLoop(threading.Thread):
                     local_pair = self._stt_local(prep_speech(arr, samplerate=samplerate))
                 local_raw, _ = local_pair
                 local_clean = _structuralize_transcript(local_raw, use_llm=False)
-                handled = self._handle_abort_or_control(local_clean, buf=buf, allow_sleep=False)
+                handled = self._handle_abort_or_control(
+                    local_clean, buf=buf, allow_sleep=False, allow_open_abort=True
+                )
                 return {"action": handled} if handled else None
 
         print(
@@ -1058,7 +1126,9 @@ class VoiceLoop(threading.Thread):
         if not cmd:
             return None
 
-        handled = self._handle_abort_or_control(cmd, buf=buf, allow_sleep=True)
+        handled = self._handle_abort_or_control(
+            cmd, buf=buf, allow_sleep=True, allow_open_abort=barge_in
+        )
         if handled is not None:
             return {"action": handled}
 
@@ -1112,8 +1182,9 @@ class VoiceLoop(threading.Thread):
         self._start_mmdevice_watcher()
         stream = _RingAudioStream(sd, np, samplerate=samplerate, chunk_s=0.5)
         use_stream = stream.start()
+        self._using_stream = use_stream
         if not use_stream:
-            self._start_barge_in()
+            self._ensure_barge_in_fallback()
         buf: list = []                  # rolling [(chunk, energy), ...] history
         speech: list = []               # accumulates CURRENT utterance (raw chunks)
         quiet = 0                       # consecutive below-threshold chunks
@@ -1133,20 +1204,9 @@ class VoiceLoop(threading.Thread):
                     time.sleep(0.1)
                     continue
 
-                now = time.monotonic()
-                if self._mic_dirty.is_set() or (use_stream and not stream.active):
-                    self._mic_dirty.clear()
-                    if use_stream:
-                        stream.stop()
-                    self.refresh_mic_if_changed(sd, reinit=True)
-                    if use_stream:
-                        use_stream = stream.start()
-                    last_mic_check = now
-                elif now - last_mic_check >= 5.0:
-                    last_mic_check = now
-                    if self.refresh_mic_if_changed(sd, reinit=False) and use_stream:
-                        stream.stop()
-                        use_stream = stream.start()
+                use_stream, last_mic_check = self._recover_or_refresh_stream(
+                    sd, stream, use_stream, time.monotonic(), last_mic_check
+                )
 
                 chunk = stream.read(timeout=1.0) if use_stream else _capture(sd, np, samplerate, frame)
                 if chunk is None:
@@ -1466,7 +1526,7 @@ class VoiceLoop(threading.Thread):
             frame = 8000
             while True:
                 try:
-                    if not _tts_lock.locked() or is_muted():
+                    if self._using_stream or not _tts_lock.locked() or is_muted():
                         time.sleep(0.1)
                         continue
                     chunk = _capture(sd, np, 16000, frame, timeout=0.1)
