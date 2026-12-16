@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import os
 import re
 import shlex
@@ -9,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from typing import Protocol, runtime_checkable
 
 import cancellation
@@ -25,6 +27,16 @@ _GLOBAL_ADB_CMDS = frozenset({
 })
 _CONTACT_ROW_RE = re.compile(r"^Row:\s*\d+\s+display_name=(.*?),\s*data1=(.*)$")
 _CONTACT_ROW_REV_RE = re.compile(r"^Row:\s*\d+\s+data1=(.*?),\s*display_name=(.*)$")
+_UNSET = object()
+COMPANION_ACK_TIMEOUT_S = 5.0
+
+
+def _sanitize_untrusted_text(raw: str) -> str:
+    """Redact secrets and filter indirect prompt injections from phone text."""
+    import guard
+
+    clean, suspicious = guard.filter_untrusted(guard.redact(raw))
+    return ("⚠ possible prompt-injection filtered\n" if suspicious else "") + clean
 
 
 class ADBError(RuntimeError):
@@ -420,15 +432,11 @@ class AdbBridge:
         """All visible text on the phone screen, from the UI tree (no OCR needed)."""
         texts = [a["text"] for a in self._read_ui_nodes() if a.get("text", "").strip()]
         raw = "\n".join(texts[:60]) or "(no text on screen)"
-        import guard
-        clean, suspicious = guard.filter_untrusted(guard.redact(raw))
-        return ("⚠ possible prompt-injection filtered\n" if suspicious else "") + clean
+        return _sanitize_untrusted_text(raw)
 
     def read_notifications(self) -> str:
         raw = self._run_adb("shell", "dumpsys", "notification", "--noredact", timeout=20)[:4000]
-        import guard
-        clean, suspicious = guard.filter_untrusted(guard.redact(raw))
-        return ("⚠ possible prompt-injection filtered\n" if suspicious else "") + clean
+        return _sanitize_untrusted_text(raw)
 
     def open_dialer(self, number_or_contact: str) -> str:
         """Open Android Dialer pre-filled with tel:<E164> (never ACTION_CALL)."""
@@ -525,27 +533,322 @@ class AdbBridge:
             }
 
 
+class CompanionBridge:
+    """PhoneBridge implementation over authenticated /mobile/ws Companion transport."""
+
+    def __init__(
+        self,
+        transport,
+        device_id: str = "companion",
+        device_name: str = "",
+        adb_fallback: AdbBridge | None | object = _UNSET,
+        ack_timeout: float = COMPANION_ACK_TIMEOUT_S,
+        max_retries: int = 1,
+    ):
+        self._transport = transport
+        self.device_id = device_id
+        self.device_name = device_name
+        self._adb_fallback = get_adb_bridge() if adb_fallback is _UNSET else adb_fallback
+        self.ack_timeout = float(ack_timeout)
+        self.max_retries = int(max_retries)
+        self._state_lock = threading.Lock()
+        self._battery_level: str | int | None = None
+        self._locked: bool | None = None
+        self._notifications: deque[dict] = deque(maxlen=100)
+
+    def update_state(self, *, battery_level=None, locked: bool | None = None) -> None:
+        with self._state_lock:
+            if battery_level is not None:
+                self._battery_level = battery_level
+            if locked is not None:
+                self._locked = bool(locked)
+
+    def record_notification(self, notif: dict) -> dict:
+        """Sanitize and cache an inbound notification streamed from companion app."""
+        import guard
+
+        clean_item: dict = {}
+        suspicious = False
+        for k, v in (notif or {}).items():
+            if isinstance(v, str):
+                cleaned, sus = guard.filter_untrusted(guard.redact(v))
+                suspicious = suspicious or sus
+                clean_item[k] = cleaned
+            else:
+                clean_item[k] = v
+        if suspicious:
+            clean_item["filtered"] = True
+        with self._state_lock:
+            self._notifications.append(clean_item)
+        return clean_item
+
+    @staticmethod
+    def _is_locked_response(resp: dict) -> bool:
+        resp_type = str(resp.get("type") or "").lower()
+        payload = resp.get("payload") if isinstance(resp.get("payload"), dict) else {}
+        if payload.get("locked") is True:
+            return True
+        err = str(payload.get("error") or "").lower()
+        msg = str(payload.get("message") or payload.get("detail") or "").lower()
+        if err in ("phone_locked", "screen_locked", "locked"):
+            return True
+        return (resp_type == "error" or payload.get("ok") is False) and (
+            "phone is locked" in msg or "screen is locked" in msg or "keyguard" in msg
+        )
+
+    def _try_adb_unlock(self) -> bool:
+        import config
+
+        pin = (getattr(config, "PHONE_PIN", "") or "").strip()
+        if not pin or self._adb_fallback is None:
+            return False
+        try:
+            self._adb_fallback.ensure_connected(timeout=5)
+            self._adb_fallback.wake_and_unlock(pin=pin)
+            with self._state_lock:
+                self._locked = False
+            return True
+        except ADBError:
+            return False
+
+    def _send_once(self, msg_type: str, payload: dict, expect_ack: bool, tok) -> dict:
+        env = {
+            "id": str(uuid.uuid4()),
+            "type": msg_type,
+            "payload": dict(payload or {}),
+            "ack_required": bool(expect_ack),
+        }
+        return self._transport.send_envelope(
+            env,
+            expect_ack=expect_ack,
+            timeout=self.ack_timeout,
+            retries=self.max_retries,
+            cancel_token=tok,
+        )
+
+    def _request(
+        self,
+        msg_type: str,
+        payload: dict,
+        expect_ack: bool = True,
+        allow_unlock_retry: bool = False,
+    ) -> dict:
+        tok = cancellation.current_token()
+        if tok is not None:
+            tok.throw_if_cancelled()
+        if hasattr(self._transport, "is_connected") and not self._transport.is_connected():
+            raise ADBError("Companion phone bridge is disconnected.")
+
+        resp = self._send_once(msg_type, payload, expect_ack, tok)
+        if self._is_locked_response(resp):
+            with self._state_lock:
+                self._locked = True
+            if allow_unlock_retry and self._try_adb_unlock():
+                resp = self._send_once(msg_type, payload, expect_ack, tok)
+                if self._is_locked_response(resp):
+                    raise ADBError("Phone is locked — unlock to continue")
+            else:
+                raise ADBError("Phone is locked — unlock to continue")
+
+        resp_type = str(resp.get("type") or "").lower()
+        rp = resp.get("payload") if isinstance(resp.get("payload"), dict) else {}
+        if rp.get("error") == "not_found" or rp.get("found") is False:
+            return resp
+        if resp_type == "error" or rp.get("ok") is False:
+            detail = str(
+                rp.get("message")
+                or rp.get("detail")
+                or rp.get("error")
+                or f"Companion error for {msg_type}"
+            )
+            raise ADBError(detail)
+        return resp
+
+    def get_state(self) -> dict:
+        connected = (
+            bool(self._transport.is_connected())
+            if hasattr(self._transport, "is_connected")
+            else True
+        )
+        with self._state_lock:
+            bat = self._battery_level
+            locked = self._locked
+        st: dict = {
+            "device": self.device_id,
+            "device_name": self.device_name,
+            "connected": connected,
+            "configured": True,
+            "transport": "companion",
+        }
+        if bat is not None:
+            st["battery_level"] = bat
+        if locked is not None:
+            st["locked"] = locked
+        return st
+
+    def read_notifications(self) -> str:
+        with self._state_lock:
+            items = list(self._notifications)
+        if not items:
+            return "(no notifications)"
+        lines = []
+        for item in items[-30:]:
+            app = str(item.get("app") or item.get("package") or "phone").strip()
+            title = str(item.get("title") or "").strip()
+            body = str(item.get("text") or item.get("body") or item.get("summary") or "").strip()
+            head = f"[{app}] {title}".strip() if title else f"[{app}]"
+            lines.append(f"{head}: {body}".strip(": "))
+        return _sanitize_untrusted_text("\n".join(lines)[:4000])
+
+    def read_screen_text(self) -> str:
+        resp = self._request("ui_dump", {}, expect_ack=True, allow_unlock_retry=True)
+        p = resp.get("payload") if isinstance(resp.get("payload"), dict) else {}
+        if isinstance(p.get("texts"), list):
+            raw = "\n".join(str(t) for t in p["texts"] if str(t).strip())
+        elif isinstance(p.get("nodes"), list):
+            parts = []
+            for n in p["nodes"]:
+                txt = n.get("text", "") if isinstance(n, dict) else str(n)
+                if str(txt).strip():
+                    parts.append(str(txt))
+            raw = "\n".join(parts)
+        else:
+            raw = str(p.get("text") or "")
+        return _sanitize_untrusted_text(raw[:4000] or "(no text on screen)")
+
+    def tap_by_text(self, text: str) -> str:
+        resp = self._request("tap_text", {"text": text}, expect_ack=True, allow_unlock_retry=True)
+        p = resp.get("payload") if isinstance(resp.get("payload"), dict) else {}
+        if p.get("found") is False or p.get("error") == "not_found":
+            return str(p.get("message") or f"No element matching '{text}' on screen.")
+        return str(p.get("message") or f"Tapped '{text}'.")
+
+    def tap_by_id(self, resource_id: str) -> str:
+        resp = self._request(
+            "tap_id", {"resource_id": resource_id}, expect_ack=True, allow_unlock_retry=True
+        )
+        p = resp.get("payload") if isinstance(resp.get("payload"), dict) else {}
+        if p.get("found") is False or p.get("error") == "not_found":
+            return str(p.get("message") or f"No element with resource-id '{resource_id}' on screen.")
+        return str(p.get("message") or f"Tapped resource-id '{resource_id}'.")
+
+    def open_app(self, package_name: str) -> str:
+        resp = self._request(
+            "open_app", {"package_name": package_name}, expect_ack=True, allow_unlock_retry=True
+        )
+        p = resp.get("payload") if isinstance(resp.get("payload"), dict) else {}
+        return str(p.get("message") or f"Launched {package_name}.")
+
+    def open_sms_composer(self, number_or_contact: str, text: str = "") -> str:
+        e164, label, err = _resolve_phone_target(number_or_contact)
+        if not e164:
+            return err
+        body = "" if text is None else str(text)
+        self._request(
+            "sms_compose",
+            {"phone": e164, "number": e164, "label": label, "text": body},
+            expect_ack=True,
+            allow_unlock_retry=False,
+        )
+        detail = f" with pre-filled message ({len(body)} chars)" if body else ""
+        return f"Opened SMS composer for {label} ({e164}){detail}. Tap Send on the phone to send."
+
+    def open_dialer(self, number_or_contact: str) -> str:
+        e164, label, err = _resolve_phone_target(number_or_contact)
+        if not e164:
+            return err
+        self._request(
+            "dial_open",
+            {"phone": e164, "number": e164, "label": label},
+            expect_ack=True,
+            allow_unlock_retry=False,
+        )
+        return f"Opened phone dialer for {label} ({e164}). Tap Call on the phone to dial."
+
+    def sync_contacts(self) -> list[dict]:
+        resp = self._request("contact_sync", {}, expect_ack=True, allow_unlock_retry=False)
+        p = resp.get("payload") if isinstance(resp.get("payload"), dict) else {}
+        items: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+        for row in p.get("contacts") or []:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("name") or "").strip()
+            phone = str(row.get("phone") or "").strip()
+            if not name or not phone:
+                continue
+            key = (name, phone)
+            if key not in seen:
+                seen.add(key)
+                items.append({"name": name, "phone": phone})
+        return items
+
+    def wake_and_unlock(self, pin: str | None = None) -> str:
+        import config
+
+        effective_pin = (pin if pin is not None else getattr(config, "PHONE_PIN", "") or "").strip()
+        if self._adb_fallback is not None and effective_pin:
+            try:
+                self._adb_fallback.ensure_connected(timeout=5)
+                res = self._adb_fallback.wake_and_unlock(pin=effective_pin)
+                with self._state_lock:
+                    self._locked = False
+                return res
+            except ADBError as exc:
+                raise ADBError("Phone is locked — unlock to continue") from exc
+        raise ADBError("Phone is locked — unlock to continue")
+
+
 _bridge_lock = threading.Lock()
 _bridge: PhoneBridge | None = None
+_adb_bridge: AdbBridge | None = None
+
+
+def get_adb_bridge() -> AdbBridge:
+    """Return the singleton AdbBridge instance used as default and fallback."""
+    global _adb_bridge
+    with _bridge_lock:
+        if isinstance(_bridge, AdbBridge):
+            _adb_bridge = _bridge
+        elif _adb_bridge is None:
+            _adb_bridge = AdbBridge()
+        return _adb_bridge
 
 
 def get_bridge() -> PhoneBridge:
     """Return the active PhoneBridge instance (defaults to a singleton AdbBridge)."""
-    global _bridge
+    global _bridge, _adb_bridge
     with _bridge_lock:
         if _bridge is None:
-            _bridge = AdbBridge()
+            if _adb_bridge is None:
+                _adb_bridge = AdbBridge()
+            _bridge = _adb_bridge
         return _bridge
 
 
 def set_bridge(bridge: PhoneBridge) -> PhoneBridge:
     """Install a PhoneBridge implementation as the active bridge."""
-    global _bridge
+    global _bridge, _adb_bridge
     if not isinstance(bridge, PhoneBridge):
         raise TypeError(f"Expected PhoneBridge implementation, got {type(bridge).__name__}")
     with _bridge_lock:
+        if isinstance(_bridge, AdbBridge):
+            _adb_bridge = _bridge
+        elif isinstance(bridge, AdbBridge):
+            _adb_bridge = bridge
         _bridge = bridge
         return _bridge
+
+
+def restore_adb_bridge(expected_bridge: PhoneBridge | None = None) -> AdbBridge:
+    """Revert the active PhoneBridge back to AdbBridge if matching `expected_bridge`."""
+    global _bridge, _adb_bridge
+    with _bridge_lock:
+        if _adb_bridge is None:
+            _adb_bridge = AdbBridge()
+        if expected_bridge is None or _bridge is expected_bridge:
+            _bridge = _adb_bridge
+        return _adb_bridge
 
 
 def _adb(*args, timeout=15):

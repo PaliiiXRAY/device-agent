@@ -1,6 +1,7 @@
 """Persistent memory for the assistant (SQLite): conversations, tasks,
 reminders, notes, habits and a full activity log of everything it did."""
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -110,6 +111,21 @@ def _init_schema(conn: sqlite3.Connection):
             notes TEXT DEFAULT '',
             updated_ts TEXT);
         CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
+        CREATE TABLE IF NOT EXISTS paired_devices(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            device_id TEXT UNIQUE NOT NULL,
+            device_name TEXT DEFAULT '',
+            token_hash TEXT NOT NULL,
+            created_ts TEXT,
+            last_seen_ts TEXT,
+            revoked INTEGER DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS idx_paired_devices_token ON paired_devices(token_hash);
+        CREATE TABLE IF NOT EXISTS pairing_codes(
+            code_hash TEXT PRIMARY KEY,
+            device_name TEXT DEFAULT '',
+            created_ts TEXT,
+            expires_ts TEXT NOT NULL,
+            used INTEGER DEFAULT 0);
     """)
     _migrate_approvals(conn)
 
@@ -680,6 +696,158 @@ def list_contacts(limit: int = 100) -> list[dict]:
             "SELECT * FROM contacts ORDER BY LOWER(name) ASC, id ASC LIMIT ?",
             (limit,),
         ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------- mobile pairing & paired devices ----------
+def _hash_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def create_pairing_code(code: str, device_name: str = "", ttl_seconds: float = 300.0) -> dict:
+    """Persist a SHA-256 hashed one-time pairing code with expiry."""
+    now_dt = datetime.now()
+    created_ts = now_dt.isoformat(timespec="seconds")
+    expires_ts = (now_dt + timedelta(seconds=float(ttl_seconds))).isoformat(timespec="microseconds")
+    code_hash = _hash_token(str(code).strip())
+    clean_name = (device_name or "").strip()[:120]
+    with _lock:
+        _db().execute(
+            "DELETE FROM pairing_codes WHERE used=1 OR expires_ts <= ?",
+            (now_dt.isoformat(timespec="microseconds"),),
+        )
+        _db().execute(
+            "INSERT OR REPLACE INTO pairing_codes(code_hash, device_name, created_ts, expires_ts, used) "
+            "VALUES(?,?,?,?,0)",
+            (code_hash, clean_name, created_ts, expires_ts),
+        )
+        _db().commit()
+    return {"created_ts": created_ts, "expires_ts": expires_ts, "ttl_seconds": int(ttl_seconds)}
+
+
+def consume_pairing_code(code: str) -> dict | None:
+    """Atomically verify and consume a non-expired one-time pairing code."""
+    clean = (code or "").strip()
+    if not clean:
+        return None
+    code_hash = _hash_token(clean)
+    now_dt = datetime.now()
+    with _lock:
+        row = _db().execute(
+            "SELECT code_hash, device_name, created_ts, expires_ts, used "
+            "FROM pairing_codes WHERE code_hash=? AND used=0",
+            (code_hash,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            exp_dt = datetime.fromisoformat(row["expires_ts"])
+        except ValueError:
+            return None
+        if exp_dt.tzinfo is not None:
+            exp_dt = exp_dt.replace(tzinfo=None)
+        if exp_dt <= now_dt:
+            _db().execute("UPDATE pairing_codes SET used=1 WHERE code_hash=?", (code_hash,))
+            _db().commit()
+            return None
+        cur = _db().execute(
+            "UPDATE pairing_codes SET used=1 WHERE code_hash=? AND used=0",
+            (code_hash,),
+        )
+        _db().commit()
+        if cur.rowcount != 1:
+            return None
+        return dict(row)
+
+
+def register_paired_device(device_id: str, raw_token: str, device_name: str = "") -> dict:
+    """Store or update a paired mobile device with a SHA-256 hashed session token."""
+    clean_id = (device_id or "").strip()[:128]
+    clean_name = (device_name or "").strip()[:120]
+    if not clean_id or not raw_token:
+        raise ValueError("device_id and raw_token are required")
+    token_hash = _hash_token(raw_token)
+    now = _now()
+    with _lock:
+        _db().execute(
+            "INSERT INTO paired_devices(device_id, device_name, token_hash, created_ts, last_seen_ts, revoked) "
+            "VALUES(?,?,?,?,?,0) "
+            "ON CONFLICT(device_id) DO UPDATE SET "
+            "device_name=excluded.device_name, token_hash=excluded.token_hash, "
+            "last_seen_ts=excluded.last_seen_ts, revoked=0",
+            (clean_id, clean_name, token_hash, now, now),
+        )
+        _db().commit()
+    return {"device_id": clean_id, "device_name": clean_name, "created_ts": now}
+
+
+def verify_paired_device(raw_token: str, device_id: str | None = None) -> dict | None:
+    """Validate a paired device token (SHA-256 lookup) and update last_seen_ts."""
+    if not raw_token:
+        return None
+    token_hash = _hash_token(raw_token)
+    now = _now()
+    with _lock:
+        if device_id:
+            row = _db().execute(
+                "SELECT id, device_id, device_name, created_ts, last_seen_ts, revoked "
+                "FROM paired_devices WHERE token_hash=? AND device_id=? AND revoked=0",
+                (token_hash, device_id),
+            ).fetchone()
+        else:
+            row = _db().execute(
+                "SELECT id, device_id, device_name, created_ts, last_seen_ts, revoked "
+                "FROM paired_devices WHERE token_hash=? AND revoked=0",
+                (token_hash,),
+            ).fetchone()
+        if row is None:
+            return None
+        _db().execute(
+            "UPDATE paired_devices SET last_seen_ts=? WHERE id=?",
+            (now, row["id"]),
+        )
+        _db().commit()
+        d = dict(row)
+        d["last_seen_ts"] = now
+        return d
+
+
+def rotate_device_token(device_id: str, new_raw_token: str) -> bool:
+    """Rotate the stored SHA-256 token hash for an active paired device."""
+    if not device_id or not new_raw_token:
+        return False
+    token_hash = _hash_token(new_raw_token)
+    with _lock:
+        cur = _db().execute(
+            "UPDATE paired_devices SET token_hash=?, last_seen_ts=? "
+            "WHERE device_id=? AND revoked=0",
+            (token_hash, _now(), device_id),
+        )
+        _db().commit()
+        return cur.rowcount == 1
+
+
+def revoke_paired_device(device_id: str) -> bool:
+    """Mark a paired device as revoked so its token can no longer connect."""
+    with _lock:
+        cur = _db().execute(
+            "UPDATE paired_devices SET revoked=1 WHERE device_id=?",
+            (device_id,),
+        )
+        _db().commit()
+        return cur.rowcount > 0
+
+
+def list_paired_devices(include_revoked: bool = False) -> list[dict]:
+    """Return paired device metadata (never exposes token hashes)."""
+    q = (
+        "SELECT id, device_id, device_name, created_ts, last_seen_ts, revoked "
+        "FROM paired_devices"
+        + ("" if include_revoked else " WHERE revoked=0")
+        + " ORDER BY id DESC"
+    )
+    with _lock:
+        rows = _db().execute(q).fetchall()
     return [dict(r) for r in rows]
 
 

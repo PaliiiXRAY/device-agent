@@ -25,10 +25,42 @@ import tools_schema
 
 STATE: dict = {"phone_battery": None, "adb_connected": False,
                "cpu_pct": None, "hour": datetime.now().hour, "new_downloads": [],
-               "dsa_due_reviews": 0, "dsa_problems_today": 0}
+               "dsa_due_reviews": 0, "dsa_problems_today": 0,
+               "phone_notifications": []}
 
 _download_seen: set[str] = set()
 _state_lock = threading.Lock()
+
+
+def push_phone_notification(notif: dict) -> dict:
+    """Sanitize and record an incoming phone notification into event_bus state."""
+    import guard
+
+    clean_item: dict = {}
+    suspicious = False
+    for k, v in (notif or {}).items():
+        if isinstance(v, str):
+            redacted = guard.redact(v)
+            clean_val, sus = guard.filter_untrusted(redacted)
+            suspicious = suspicious or sus
+            clean_item[k] = clean_val
+        else:
+            clean_item[k] = v
+    if suspicious:
+        clean_item["filtered"] = True
+
+    with _state_lock:
+        lst = list(STATE.get("phone_notifications") or [])
+        lst.append(clean_item)
+        if len(lst) > 30:
+            lst = lst[-30:]
+        STATE["phone_notifications"] = lst
+
+    app = str(clean_item.get("app") or clean_item.get("package") or "phone")[:60]
+    title = str(clean_item.get("title") or "")[:100]
+    text = str(clean_item.get("text") or clean_item.get("body") or "")[:200]
+    memory.log_activity("phone_notification", f"[{app}] {title}: {text}".strip())
+    return clean_item
 
 
 def _watch_phone():

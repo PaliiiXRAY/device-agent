@@ -535,6 +535,104 @@ def speak(text: str):
     threading.Thread(target=_worker, daemon=True, name="voice-tts").start()
 
 
+_remote_stt_lock = threading.Lock()
+_remote_stt_loop = None
+
+
+def synthesize_tts_mp3(text: str, timeout: float = 5.0) -> bytes:
+    """Synthesize cleaned speech to MP3 bytes via edge-tts; return b'' on failure."""
+    cleaned = _clean_for_speech(text)
+    if not cleaned:
+        return b""
+    try:
+        import asyncio
+        import edge_tts
+    except Exception:
+        return b""
+
+    voice = os.getenv("TTS_VOICE", "en-US-GuyNeural")
+
+    async def _gen() -> bytes:
+        chunks: list[bytes] = []
+        comm = edge_tts.Communicate(cleaned, voice)
+        async for ev in comm.stream():
+            if ev.get("type") == "audio" and ev.get("data"):
+                chunks.append(ev["data"])
+        return b"".join(chunks)
+
+    async def _gen_timed() -> bytes:
+        return await asyncio.wait_for(_gen(), timeout=timeout)
+
+    try:
+        try:
+            asyncio.get_running_loop()
+            # Already inside an event loop: run in a dedicated worker thread
+            out: list[bytes] = []
+            err: list[BaseException] = []
+
+            def _runner():
+                try:
+                    out.append(asyncio.run(_gen_timed()))
+                except BaseException as exc:
+                    err.append(exc)
+
+            th = threading.Thread(target=_runner, daemon=True)
+            th.start()
+            th.join(timeout=timeout + 1.0)
+            if err or not out:
+                return b""
+            return out[0]
+        except RuntimeError:
+            return asyncio.run(_gen_timed())
+    except Exception:
+        return b""
+
+
+def transcribe_wav_bytes(wav_bytes: bytes) -> str:
+    """Decode PCM WAV bytes into mono 16 kHz float32 audio and transcribe via VoiceLoop._stt."""
+    import io
+    import wave
+    import numpy as _np
+
+    if not wav_bytes:
+        raise ValueError("Empty WAV audio payload.")
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            nframes = wf.getnframes()
+            frames = wf.readframes(nframes)
+    except wave.Error as exc:
+        raise ValueError(f"Invalid WAV container: {exc}") from exc
+
+    if nframes <= 0 or framerate <= 0 or nchannels < 1 or sampwidth not in (1, 2, 4):
+        raise ValueError("Unsupported or empty WAV format.")
+
+    if sampwidth == 1:
+        arr = (_np.frombuffer(frames, dtype=_np.uint8).astype(_np.float32) - 128.0) / 128.0
+    elif sampwidth == 2:
+        arr = _np.frombuffer(frames, dtype=_np.int16).astype(_np.float32) / 32768.0
+    else:
+        arr = _np.frombuffer(frames, dtype=_np.int32).astype(_np.float32) / 2147483648.0
+
+    if nchannels > 1:
+        usable = (arr.size // nchannels) * nchannels
+        arr = arr[:usable].reshape(-1, nchannels).mean(axis=1).astype(_np.float32)
+
+    if framerate != 16000:
+        arr = _resample(arr, framerate, 16000, _np)
+
+    global _remote_stt_loop
+    with _remote_stt_lock:
+        if _remote_stt_loop is None:
+            _remote_stt_loop = VoiceLoop()
+        loop = _remote_stt_loop
+
+    raw_text, _ = loop._stt(arr)
+    return _structuralize_transcript(raw_text)
+
+
 # ---------------- STT & Model Resolution ----------------
 def _resolve_stt_models() -> tuple[str, str]:
     """Resolve `(cloud_stt_model, local_stt_model)` from `model_registry` 'stt' alias."""

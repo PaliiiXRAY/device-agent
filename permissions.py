@@ -11,6 +11,33 @@ import config
 import memory
 
 _tls = threading.local()
+_approval_hooks: dict = {}
+_approval_hooks_lock = threading.Lock()
+
+
+def set_approval_hook(name: str, fn) -> None:
+    """Register or replace an outbound approval-request hook (e.g., companion WS)."""
+    with _approval_hooks_lock:
+        if fn is None:
+            _approval_hooks.pop(name, None)
+        else:
+            _approval_hooks[name] = fn
+
+
+def clear_approval_hook(name: str) -> None:
+    """Remove a registered approval-request hook."""
+    with _approval_hooks_lock:
+        _approval_hooks.pop(name, None)
+
+
+def _dispatch_approval_hooks(payload: dict) -> None:
+    with _approval_hooks_lock:
+        hooks = list(_approval_hooks.values())
+    for fn in hooks:
+        try:
+            fn(dict(payload))
+        except Exception:
+            pass
 
 # READ   – observe only (screenshots, stats, lists)
 # LOW    – harmless actions (open app, type, notify)
@@ -196,7 +223,19 @@ def request_approval(tool: str, args: dict, channel: str,
                 pass
         threading.Thread(target=_notify, daemon=True, name="approval-notify").start()
     import agent_brain
-    agent_brain._speak(channel, _format_approval_prompt(tool, args, risk))
+    prompt = _format_approval_prompt(tool, args, risk)
+    agent_brain._speak(channel, prompt)
+    _dispatch_approval_hooks({
+        "approval_id": aid,
+        "tool": tool,
+        "args": args,
+        "risk": risk,
+        "channel": channel,
+        "summary": prompt,
+        "description": desc,
+        "idempotency_key": idempotency_key,
+        "ttl_seconds": effective_ttl,
+    })
 
     deadline = time.time() + effective_ttl
     while time.time() < deadline:

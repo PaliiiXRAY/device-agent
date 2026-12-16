@@ -88,6 +88,8 @@ import voice_service
 
 
 def start_uvicorn():
+    import server
+    server.validate_bind_security()
     import uvicorn
     uvicorn.run("server:app", host=config.SERVER_HOST, port=config.SERVER_PORT,
                 log_level="warning")
