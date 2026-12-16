@@ -30,6 +30,9 @@ RISK_LEVELS: dict[str, str] = {
     "mobile_read_screen_text": "read",
     "mobile_read_notifications": "read",
     "mobile_shell": "high",
+    "mobile_dial": "high",
+    "mobile_open_sms": "high",
+    "mobile_list_devices": "read",
     # desktop
     "desktop_run_command": "high",
     "desktop_open_app": "low",

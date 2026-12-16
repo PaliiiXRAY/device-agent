@@ -42,10 +42,29 @@ def _watch_phone():
 
 def mobile_state() -> dict:
     try:
+        import inspect
         import mobile_controller
+
         s = mobile_controller.get_state()
-        return {"adb_connected": s["connected"],
-                "phone_battery": int(s.get("battery_level") or 0) if s["connected"] else None}
+        if not s.get("connected") and not s.get("configured"):
+            get_bridge = getattr(mobile_controller, "get_bridge", None)
+            bridge = get_bridge() if callable(get_bridge) else None
+            if bridge is not None and hasattr(bridge, "get_state"):
+                try:
+                    params = inspect.signature(bridge.get_state).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                if "probe_usb" in params:
+                    s = bridge.get_state(probe_usb=True)
+        connected = bool(s.get("connected"))
+        battery = None
+        if connected:
+            raw_lvl = s.get("battery_level")
+            try:
+                battery = int(raw_lvl) if raw_lvl not in (None, "", "?") else None
+            except (TypeError, ValueError):
+                battery = None
+        return {"adb_connected": connected, "phone_battery": battery}
     except Exception:
         return {"adb_connected": False, "phone_battery": None}
 
@@ -224,10 +243,28 @@ class EventBus(threading.Thread):
 
         # built-in hard-wired events (no LLM needed)
         if prev.get("adb_connected") and not cur.get("adb_connected"):
-            tools_schema.execute_tool("desktop_notify", {
-                "title": config.ASSISTANT_NAME.capitalize(),
-                "message": "Phone disconnected from ADB."})
-            memory.log_activity("event", "phone_disconnected")
+            reconnected = False
+            try:
+                import mobile_controller
+                bridge = getattr(mobile_controller, "get_bridge", lambda: None)()
+                watchdog = getattr(bridge, "reconnect_watchdog", None)
+                if callable(watchdog):
+                    serial = watchdog()
+                    if serial:
+                        refreshed = mobile_state()
+                        with _state_lock:
+                            STATE.update(refreshed)
+                        reconnected = bool(refreshed.get("adb_connected"))
+                        if reconnected:
+                            memory.log_activity("event", f"phone_reconnected ({serial})")
+            except Exception:
+                reconnected = False
+
+            if not reconnected:
+                tools_schema.execute_tool("desktop_notify", {
+                    "title": config.ASSISTANT_NAME.capitalize(),
+                    "message": "Phone disconnected from ADB."})
+                memory.log_activity("event", "phone_disconnected")
 
         # DSA: first time overdue revisions appear today, one gentle nag
         if cur.get("dsa_due_reviews") and not prev.get("dsa_due_reviews") \
