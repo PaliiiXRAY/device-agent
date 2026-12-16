@@ -46,11 +46,18 @@ ADB_HOST = os.getenv("ADB_HOST", "127.0.0.1:5555")
 PHONE_PIN = os.getenv("PHONE_PIN", "")          # used by voice flows only, never logged
 
 # --- Identity & voice ---
-ASSISTANT_NAME = os.getenv("ASSISTANT_NAME", "jarvis").lower()
+ASSISTANT_NAME = os.getenv("ASSISTANT_NAME", "aarvi").lower()
+_DEFAULT_WAKE_WORDS = (
+    "aarvi,hey aarvi,come on aarvi,ok aarvi,aarbi,hey aarbi"
+    if ASSISTANT_NAME == "aarvi"
+    else f"{ASSISTANT_NAME},hey {ASSISTANT_NAME},come on {ASSISTANT_NAME},ok {ASSISTANT_NAME}"
+)
 WAKE_WORDS = [w.strip().lower() for w in os.getenv(
-    "WAKE_WORDS", f"{ASSISTANT_NAME},hey {ASSISTANT_NAME},ok {ASSISTANT_NAME}").split(",") if w.strip()]
+    "WAKE_WORDS", _DEFAULT_WAKE_WORDS).split(",") if w.strip()]
 VOICE_ENABLED = os.getenv("VOICE_ENABLED", "1") == "1"
 TTS_ENABLED = os.getenv("TTS_ENABLED", "1") == "1"
+OPENWAKEWORD_MODEL = os.getenv("OPENWAKEWORD_MODEL", "").strip()
+VOICE_MUTE_HOTKEY = os.getenv("VOICE_MUTE_HOTKEY", "<cmd>+<alt>+m").strip()
 
 # --- Telegram ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")

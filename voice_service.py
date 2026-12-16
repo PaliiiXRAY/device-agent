@@ -1,15 +1,19 @@
-"""Voice interface (Phase 5): always-on microphone listening for the wake word
-("hey jarvis"), then transcribes the command, runs the agent, and speaks the
-result back through Windows SAPI voices.
+"""Voice interface: local-first VAD + wake detection, post-wake cloud STT,
+half-duplex speaker mode vs full-duplex headset barge-in, mic hot-swap, and
+<250 ms cooperative cancellation.
 
-Tech: sounddevice+numpy for capture, faster-whisper for offline STT
-(auto-downloads a tiny model on first run), pyttsx3 for offline TTS.
-Everything degrades gracefully if a mic is missing."""
+Tech: sounddevice+numpy for capture, Silero VAD + openWakeWord/faster-whisper
+for 100% local pre-wake gating, Groq STT (post-wake/follow-up only) via
+model_registry, edge-tts (pygame/playsound3) with pyttsx3 fallback."""
 
+import os
 import queue
 import threading
+import time
 
+import cancellation
 import config
+import model_registry
 
 _tts_lock = threading.Lock()
 # PortAudio deadlocks if two threads open the mic at once (main loop + barge-in
@@ -18,12 +22,28 @@ _tts_lock = threading.Lock()
 _mic_lock = threading.Lock()
 
 
-# Capture endpoint resolved once on first use (device index, native rate,
-# channel count, chosen channel). WASAPI is preferred over MME because MME's
-# built-in resampling badly degraded our 44.1/48 kHz mic down to 16 kHz.
-_mic_cfg = {"device": "__unset__", "native_sr": None, "api": "", "channels": 1,
-            "best_ch": None}
+def _emit_hud(payload: dict) -> None:
+    """Publish a non-blocking JSON event to the HUD / SSE channel."""
+    try:
+        import json
+        import agent_brain
+        agent_brain._speak("hud", json.dumps(payload))
+    except Exception:
+        pass
 
+
+# Capture endpoint resolved dynamically and refreshed on hot-swap/device errors.
+# WASAPI is preferred over MME because MME's built-in resampling badly degraded
+# 44.1/48 kHz mics down to 16 kHz.
+_mic_cfg = {
+    "device": "__unset__",
+    "native_sr": None,
+    "api": "",
+    "channels": 1,
+    "best_ch": None,
+    "name": "",
+    "is_headset": False,
+}
 
 _EXTERNAL_MIC_KEYWORDS = (
     "headset", "earbud", "buds", "bluetooth", "hands-free", "handsfree",
@@ -31,15 +51,22 @@ _EXTERNAL_MIC_KEYWORDS = (
 )
 
 
-def _resolve_mic(sd):
-    """Pick the best capture endpoint once: prefer connected external mics
-    (Bluetooth headset/earbuds/USB), then WASAPI 'Microphone Array', then
-    the system default input."""
-    if _mic_cfg["device"] != "__unset__":
-        return
-    device, native_sr, channels, api = None, 48000, 1, "default"
+def _is_external_mic_name(name: str | None) -> bool:
+    """Return True when the device name indicates an external headset/earbud/USB mic."""
+    low = (name or "").strip().lower()
+    return bool(low and any(k in low for k in _EXTERNAL_MIC_KEYWORDS))
+
+
+def is_headset_active() -> bool:
+    """Return True when an external headset/earbud/USB mic is currently active."""
+    return bool(_mic_cfg.get("is_headset", False))
+
+
+def _select_mic_candidate(sd) -> tuple[int | None, int, int, str, str, bool]:
+    """Query host audio endpoints and pick the highest-priority capture device."""
+    device, native_sr, channels, api, full_name = None, 48000, 1, "default", "system default"
     try:
-        apis = sd.query_hostapis()
+        apis = list(sd.query_hostapis())
         wasapi = next((i for i, a in enumerate(apis) if "WASAPI" in a["name"]), None)
         devices = list(sd.query_devices())
         best = None
@@ -49,8 +76,7 @@ def _resolve_mic(sd):
                 continue
             if wasapi is not None and d["hostapi"] != wasapi:
                 continue
-            low_name = d["name"].lower()
-            if any(k in low_name for k in _EXTERNAL_MIC_KEYWORDS):
+            if _is_external_mic_name(d.get("name")):
                 best = (i, d)
                 break
         # 2) Built-in WASAPI Microphone Array
@@ -60,7 +86,7 @@ def _resolve_mic(sd):
                     continue
                 if wasapi is not None and d["hostapi"] != wasapi:
                     continue
-                if "Microphone Array" in d["name"]:
+                if "Microphone Array" in d.get("name", ""):
                     best = (i, d)
                     break
         # 3) WASAPI default input
@@ -73,16 +99,33 @@ def _resolve_mic(sd):
             native_sr = int(d.get("default_samplerate") or 48000)
             channels = max(1, min(2, int(d.get("max_input_channels", 1))))
             api = apis[d["hostapi"]]["name"]
+            full_name = str(d.get("name") or "system default")
     except Exception:
-        device, native_sr, channels, api = None, 48000, 1, "default"
-    _mic_cfg.update(device=device, native_sr=native_sr, api=api,
-                    channels=channels)
+        device, native_sr, channels, api, full_name = None, 48000, 1, "default", "system default"
+    return device, native_sr, channels, api, full_name, _is_external_mic_name(full_name)
+
+
+def _resolve_mic(sd, force: bool = False):
+    """Pick the best capture endpoint: prefer connected external mics
+    (Bluetooth headset/earbuds/USB), then WASAPI 'Microphone Array', then
+    the system default input."""
+    if not force and _mic_cfg["device"] != "__unset__":
+        return
+    device, native_sr, channels, api, full_name, is_headset = _select_mic_candidate(sd)
+    _mic_cfg.update(
+        device=device,
+        native_sr=native_sr,
+        api=api,
+        channels=channels,
+        name=full_name,
+        is_headset=is_headset,
+    )
     try:
-        name = sd.query_devices(device)["name"][:42] if device is not None else "system default"
+        disp = sd.query_devices(device)["name"][:42] if device is not None else full_name[:42]
     except Exception:
-        name = "system default"
-    print(f"[voice-debug] mic: {name} @ {native_sr}Hz ch={channels} via {api}",
-          flush=True)
+        disp = full_name[:42]
+    mode = "headset/full-duplex" if is_headset else "speaker/half-duplex"
+    print(f"[voice-debug] mic: {disp} @ {native_sr}Hz ch={channels} via {api} ({mode})", flush=True)
 
 
 def _resample(x, sr_in, sr_out, np):
@@ -167,6 +210,16 @@ class _RingAudioStream:
         self.q: queue.Queue = queue.Queue(maxsize=24)
         self._stream = None
         self._nsr = samplerate
+        self._had_error = False
+
+    @property
+    def active(self) -> bool:
+        if self._stream is None or self._had_error:
+            return False
+        try:
+            return bool(getattr(self._stream, "active", True))
+        except Exception:
+            return False
 
     def start(self) -> bool:
         try:
@@ -176,9 +229,12 @@ class _RingAudioStream:
                 nsr = _mic_cfg["native_sr"] or self.samplerate
                 nch = _mic_cfg["channels"] or 1
                 self._nsr = nsr
+                self._had_error = False
                 block = max(1, int(round(self.chunk_s * nsr)))
 
                 def _cb(indata, frames, time_info, status):
+                    if status and not getattr(status, "input_overflow", False):
+                        self._had_error = True
                     mono = _select_best_mono(indata, self._nsr, self.samplerate, self.np)
                     try:
                         self.q.put_nowait(mono)
@@ -235,20 +291,142 @@ class _RingAudioStream:
             self._stream = None
 
 
-# ---------------- TTS ----------------
+# ---------------- Global Mute & TTS ----------------
+_mic_muted = threading.Event()
 _stop_speaking = threading.Event()
+_tts_ctrl_lock = threading.Lock()
+_tts_epoch = 0
+_active_tts_stop = None
+
+
+def is_muted() -> bool:
+    """Return True when microphone listening is globally muted (Win+Alt+M)."""
+    return _mic_muted.is_set()
+
+
+def set_muted(muted: bool) -> bool:
+    """Update global microphone mute state, stop active TTS when muting, and notify HUD."""
+    state = bool(muted)
+    if state:
+        _mic_muted.set()
+        stop_speaking()
+    else:
+        _mic_muted.clear()
+    _emit_hud({
+        "status": "muted" if state else "idle",
+        "muted": state,
+        "says": "Mic muted" if state else "Mic active",
+        "mic": _mic_cfg.get("name", ""),
+        "headset": is_headset_active(),
+    })
+    return state
+
+
+def toggle_mute() -> bool:
+    """Toggle global microphone mute state (bound to Win+Alt+M)."""
+    return set_muted(not is_muted())
+
+
+def _set_active_tts_stop(fn) -> None:
+    global _active_tts_stop
+    with _tts_ctrl_lock:
+        _active_tts_stop = fn
+
+
+def _clear_active_tts_stop(fn) -> None:
+    global _active_tts_stop
+    with _tts_ctrl_lock:
+        if _active_tts_stop is fn:
+            _active_tts_stop = None
+
+
+def is_speaking() -> bool:
+    """Return True while TTS playback is actively running."""
+    return _tts_lock.locked()
 
 
 def stop_speaking():
-    """Barge-in: cut off whatever is currently being spoken."""
+    """Barge-in / cancellation: immediately silence any active TTS playback."""
+    global _tts_epoch
+    with _tts_ctrl_lock:
+        _tts_epoch += 1
+        stopper = _active_tts_stop
     _stop_speaking.set()
+    if stopper is not None:
+        try:
+            stopper()
+        except Exception:
+            pass
 
 
-def _speak_edge(text: str) -> bool:
+def _is_tts_cancelled(epoch: int | None) -> bool:
+    """Return True if playback for `epoch` was stopped or superseded by a newer stop call."""
+    if _stop_speaking.is_set():
+        return True
+    if epoch is not None:
+        with _tts_ctrl_lock:
+            return _tts_epoch != epoch
+    return False
+
+
+def _play_with_pygame(path: str, epoch: int | None = None) -> bool:
+    import pygame
+    if not pygame.mixer.get_init():
+        pygame.mixer.init()
+    sound = pygame.mixer.Sound(path)
+    chan = sound.play()
+    _set_active_tts_stop(chan.stop)
+    try:
+        while chan.get_busy():
+            if _is_tts_cancelled(epoch):
+                chan.stop()
+                return True
+            _stop_speaking.wait(0.02)
+        return True
+    finally:
+        _clear_active_tts_stop(chan.stop)
+
+
+def _play_with_playsound3(path: str, epoch: int | None = None) -> bool:
+    import playsound3
+    try:
+        snd = playsound3.playsound(path, block=False)
+    except TypeError:
+        playsound3.playsound(path)
+        return True
+    if hasattr(snd, "is_alive") and hasattr(snd, "stop"):
+        _set_active_tts_stop(snd.stop)
+        try:
+            while snd.is_alive():
+                if _is_tts_cancelled(epoch):
+                    snd.stop()
+                    return True
+                _stop_speaking.wait(0.02)
+            return True
+        finally:
+            _clear_active_tts_stop(snd.stop)
+    return True
+
+
+def _play_audio_file(path: str, epoch: int | None = None) -> bool:
+    """Play an MP3 file via pygame or playsound3 while honoring cancellation."""
+    if _is_tts_cancelled(epoch):
+        return True
+    try:
+        return _play_with_pygame(path, epoch=epoch)
+    except Exception:
+        try:
+            return _play_with_playsound3(path, epoch=epoch)
+        except Exception:
+            return False
+
+
+def _speak_edge(text: str, epoch: int | None = None) -> bool:
     """Natural neural TTS via edge-tts; plays through the default device.
-    Returns False if edge-tts is unavailable. Honors barge-in."""
-    import os
+    Returns False if edge-tts is unavailable. Honors barge-in (<250 ms cutoff)."""
     import tempfile
+    if _is_tts_cancelled(epoch):
+        return True
     try:
         import asyncio
         import edge_tts
@@ -265,28 +443,9 @@ def _speak_edge(text: str) -> bool:
 
     try:
         asyncio.run(_gen())
-        try:
-            import time
-            import pygame
-            if not pygame.mixer.get_init():
-                pygame.mixer.init()
-            sound = pygame.mixer.Sound(path)
-            chan = sound.play()
-            while chan.get_busy():
-                if _stop_speaking.is_set():
-                    chan.stop()
-                    return True
-                time.sleep(0.05)
+        if _is_tts_cancelled(epoch):
             return True
-        except ImportError:
-            try:
-                import playsound3
-                playsound3.playsound(path)
-                return True
-            except Exception:
-                return False
-        except Exception:
-            return False
+        return _play_audio_file(path, epoch=epoch)
     except Exception:
         return False
     finally:
@@ -294,6 +453,37 @@ def _speak_edge(text: str) -> bool:
             os.remove(path)
         except OSError:
             pass
+
+
+def _speak_pyttsx3(text: str, epoch: int | None = None) -> None:
+    """Offline SAPI TTS fallback honoring `_stop_speaking` for <250 ms cutoff."""
+    if _is_tts_cancelled(epoch):
+        return
+    import pyttsx3
+    eng = pyttsx3.init()
+    eng.setProperty("rate", 180)
+    eng.say(text)
+    if hasattr(eng, "startLoop") and hasattr(eng, "iterate"):
+        eng.startLoop(False)
+        try:
+            eng.iterate()
+            while eng.isBusy() or getattr(getattr(eng, "proxy", None), "_queue", None):
+                if _is_tts_cancelled(epoch):
+                    eng.stop()
+                    break
+                _stop_speaking.wait(0.02)
+                eng.iterate()
+        finally:
+            try:
+                eng.endLoop()
+            except Exception:
+                pass
+    else:
+        _set_active_tts_stop(eng.stop)
+        try:
+            eng.runAndWait()
+        finally:
+            _clear_active_tts_stop(eng.stop)
 
 
 def _clean_for_speech(text: str) -> str:
@@ -312,51 +502,78 @@ def speak(text: str):
     if not config.TTS_ENABLED or not cleaned:
         return
 
+    with _tts_ctrl_lock:
+        _stop_speaking.clear()
+        my_epoch = _tts_epoch
+
     def _worker():
         with _tts_lock:
-            _stop_speaking.clear()
+            if _is_tts_cancelled(my_epoch):
+                return
             try:
-                if _speak_edge(cleaned):
+                if _speak_edge(cleaned, epoch=my_epoch):
                     return
             except Exception:
                 pass
+            if _is_tts_cancelled(my_epoch):
+                return
             try:
-                import pyttsx3
-                eng = pyttsx3.init()
-                eng.setProperty("rate", 180)
-                eng.say(cleaned)
-                eng.runAndWait()
+                _speak_pyttsx3(cleaned, epoch=my_epoch)
             except Exception:
                 pass
-            try:
-                import time
-                time.sleep(0.6)  # debounce to avoid hearing ourselves
-            except Exception:
-                pass
+            if not is_headset_active() and not _is_tts_cancelled(my_epoch):
+                _stop_speaking.wait(0.35)  # half-duplex echo tail debounce
 
-    threading.Thread(target=_worker, daemon=True).start()
+    threading.Thread(target=_worker, daemon=True, name="voice-tts").start()
+
+
+# ---------------- STT & Model Resolution ----------------
+def _resolve_stt_models() -> tuple[str, str]:
+    """Resolve `(cloud_stt_model, local_stt_model)` from `model_registry` 'stt' alias."""
+    cloud = ""
+    env_local = os.getenv("STT_MODEL", "").strip()
+    local = env_local or "small"
+    candidates = model_registry.resolve_alias("stt")
+    for cand in candidates:
+        if cand.startswith("local:"):
+            tag = cand[len("local:"):]
+            if tag.startswith("faster-whisper-"):
+                tag = tag[len("faster-whisper-"):]
+            if not env_local and tag:
+                local = tag
+        elif not cand.startswith("ollama:") and not cloud:
+            cloud = cand
+    if not candidates and not cloud:
+        cloud = getattr(config, "GROQ_STT_MODEL", "") or ""
+    return cloud, local
 
 
 def active_stt_label() -> str:
-    import os
-    if config.GROQ_API_KEY and config.STT_PROVIDER != "local":
-        return f"groq/{config.GROQ_STT_MODEL}"
-    return f"faster-whisper/{os.getenv('STT_MODEL', 'small')}"
+    cloud_model, local_model = _resolve_stt_models()
+    if config.GROQ_API_KEY and config.STT_PROVIDER != "local" and cloud_model:
+        return f"groq/{cloud_model}"
+    return f"faster-whisper/{local_model}"
 
 
 def _structuralize_transcript(raw_text: str, use_llm: bool | None = None) -> str:
     """Repair phonetic mishearings, filler words, and broken grammar so noisy
     speech turns into a clean, structured command (deterministic + optional LLM)."""
-    import os
     import re
     text = " ".join((raw_text or "").split()).strip()
     if not text:
         return ""
     name = config.ASSISTANT_NAME
-    # Instant phonetic repairs (0 ms) — handles common Whisper manglings of "aarvi"
+    # Instant phonetic repairs (0 ms) — handles close phonetic spellings without
+    # false-triggering on common English words like "are we" or "rv".
     phonetic_rules = [
-        (r"^(?:hey|ok|okay|hi)?\s*\b(?:are\s+we|our\s+v|r\s*v|rv|ar\s*v|army|harvey|avi|arvi|arvie|aarvie|aarbi|arbi|aavi|alvi)\b", f"hey {name}"),
-        (r"\b(?:hey|ok|okay)\s+(?:are\s+we|our\s+v|r\s*v|rv|ar\s*v|army|harvey|avi|arvi|arvie|aarvie|aarbi|arbi|aavi|alvi|ravi)\b", f"hey {name}"),
+        (
+            r"^(?:hey|ok|okay|hi)?\s*\b(?:harvey|avi|arvi|arvie|aarvie|aarbi|arbi|aavi|alvi)\b",
+            f"hey {name}",
+        ),
+        (
+            r"\b(?:hey|ok|okay)\s+(?:harvey|avi|arvi|arvie|aarvie|aarbi|arbi|aavi|alvi|ravi)\b",
+            f"hey {name}",
+        ),
         (r"\b(?:vice[\s-]+agent|device\s+aging)\b", "device agent"),
         (r"\b(?:you\s+tube)\b", "youtube"),
         (r"\b(?:grog|grok)\b", "Groq"),
@@ -370,29 +587,31 @@ def _structuralize_transcript(raw_text: str, use_llm: bool | None = None) -> str
     if not use_llm or len(text.split()) < 3:
         return text
 
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                f"You are a speech-to-text cleanup filter for an assistant named '{name}'. "
+                "Fix phonetic mishearings, split/broken words, and grammar while preserving "
+                "the speaker's exact intent and wake word. Return ONLY the cleaned sentence."
+            ),
+        },
+        {"role": "user", "content": text},
+    ]
     try:
-        from openai import OpenAI
-        if config.GROQ_API_KEY:
-            client = OpenAI(api_key=config.GROQ_API_KEY,
-                            base_url="https://api.groq.com/openai/v1", timeout=6.0)
-            model = os.getenv("GROQ_FAST_MODEL", "llama-3.1-8b-instant")
+        import agent_brain
+        if agent_brain._use_model_registry():
+            msg_dict, _, _ = agent_brain.get_provider_client().complete("fast", messages, tools=[])
+            cleaned = (msg_dict.get("content") or "").strip()
         else:
-            import agent_brain
             client = agent_brain._primary_client()
-            model = config.LLM_MODEL
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system",
-                 "content": f"You are a speech-to-text cleanup filter for an assistant named '{name}'. "
-                            "Fix phonetic mishearings, split/broken words, and grammar while preserving "
-                            "the speaker's exact intent and wake word. Return ONLY the cleaned sentence."},
-                {"role": "user", "content": text},
-            ],
-            max_tokens=120,
-            temperature=0.0,
-        )
-        cleaned = (resp.choices[0].message.content or "").strip()
+            resp = client.chat.completions.create(
+                model=config.LLM_MODEL,
+                messages=messages,
+                max_tokens=120,
+                temperature=0.0,
+            )
+            cleaned = (resp.choices[0].message.content or "").strip()
         if cleaned and len(cleaned) <= max(200, len(text) * 2):
             return cleaned
     except Exception:
@@ -400,22 +619,61 @@ def _structuralize_transcript(raw_text: str, use_llm: bool | None = None) -> str
     return text
 
 
-# ---------------- STT ----------------
 class VoiceLoop(threading.Thread):
-    """Continuous mic loop: waits for wake word, records command, executes."""
+    """Continuous mic loop: local VAD + local wake, post-wake cloud STT, and
+    real cooperative cancellation."""
+
+    WINDOW_S = 12.0
+    SILENCE_CHUNKS = 3
+    _CONVERSATION_TIMEOUT = int(os.getenv("VOICE_FOLLOWUP_SECONDS", "20"))
+    _ABORT_PHRASES = {"stop", "cancel", "shut up", "stop it", "cancel that", "abort", "halt"}
+    _SLEEP_PHRASES = {
+        "thanks", "thank you", "that's all", "thats all",
+        "stop listening", "go to sleep", "sleep",
+        "bye", "goodbye", "done", "never mind", "nevermind",
+    }
+    _CONTROL_WORDS = {
+        "stop", "cancel", "abort", "halt", "approve", "allow", "confirm", "deny", "reject",
+    }
 
     def __init__(self, model_size: str = ""):
         super().__init__(daemon=True, name="voice")
-        import os
-        self.model_size = model_size or os.getenv("STT_MODEL", "small")
+        _, local_default = _resolve_stt_models()
+        self.model_size = model_size or local_default
         self._whisper = None
+        self._oww = None
+        self._oww_model_path = ""
         self._audio_q: queue.Queue = queue.Queue()
         self._recent_clips: list = []
         self.busy = False
+        self._barge_in_pending = False
+        self._mic_dirty = threading.Event()
+        self._last_local_stt: tuple[tuple[int, float, float] | None, str, dict] | None = None
+        self._last_cmd = 0.0
+        self._last_ans = ""
+
+    @staticmethod
+    def _audio_key(audio) -> tuple[int, float, float]:
+        import numpy as _np
+        arr = _np.asarray(audio, dtype=_np.float32).flatten()
+        if arr.size == 0:
+            return (0, 0.0, 0.0)
+        return (int(arr.size), float(arr[:8].sum()), float(arr[-8:].sum()))
+
+    def _consume_local_stt(self, audio) -> tuple[str, dict] | None:
+        cached = self._last_local_stt
+        if cached is None:
+            return None
+        self._last_local_stt = None
+        key, text, st = cached
+        if key == self._audio_key(audio):
+            return text, st
+        return None
 
     def _stt_groq(self, cleaned_audio) -> tuple | None:
-        """High-accuracy fast cloud STT via Groq whisper-large-v3-turbo."""
-        if not config.GROQ_API_KEY or config.STT_PROVIDER == "local":
+        """Fast cloud STT via Groq using model resolved from model_registry 'stt' alias."""
+        stt_model, _ = _resolve_stt_models()
+        if not config.GROQ_API_KEY or config.STT_PROVIDER == "local" or not stt_model:
             return None
         try:
             import io
@@ -433,11 +691,19 @@ class VoiceLoop(threading.Thread):
             buf.seek(0)
             buf.name = "speech.wav"
 
-            client = OpenAI(api_key=config.GROQ_API_KEY,
-                            base_url="https://api.groq.com/openai/v1", timeout=10.0)
+            stt_timeout = float(
+                (model_registry.load_models_config().get("behavior") or {})
+                .get("timeouts", {})
+                .get("stt", 10.0)
+            )
+            client = OpenAI(
+                api_key=config.GROQ_API_KEY,
+                base_url=model_registry.GROQ_BASE_URL,
+                timeout=stt_timeout,
+            )
             name = config.ASSISTANT_NAME.capitalize()
             resp = client.audio.transcriptions.create(
-                model=config.GROQ_STT_MODEL,
+                model=stt_model,
                 file=buf,
                 language="en",
                 prompt=f"{name}, hey {name}, device agent, Groq, Ollama, DSA, Chrome, Windows.",
@@ -453,29 +719,21 @@ class VoiceLoop(threading.Thread):
                 "comp": max((float(s.get("compression_ratio", 1.0)) if isinstance(s, dict)
                              else float(getattr(s, "compression_ratio", 1.0)) for s in segs), default=1.0),
                 "speech_s": float(len(cleaned_audio)) / 16000.0 if text else 0.0,
-                "backend": f"groq/{config.GROQ_STT_MODEL}",
+                "backend": f"groq/{stt_model}",
             }
             return text, stats
         except Exception as e:
             print(f"[voice] groq STT fallback to local ({e})", flush=True)
             return None
 
-    # lazily load whisper (big import + model download)
-    def _stt(self, audio) -> tuple:
-        from audio_prep import prep_speech
-        audio = prep_speech(audio, samplerate=16000)
-
-        groq_res = self._stt_groq(audio)
-        if groq_res is not None:
-            return groq_res
-
+    def _stt_local(self, cleaned_audio) -> tuple[str, dict]:
+        """100% offline local STT via faster-whisper (never leaves the laptop)."""
         if self._whisper is None:
             from faster_whisper import WhisperModel
-            self._whisper = WhisperModel(self.model_size, device="cpu",
-                                         compute_type="int8")
-        # No initial_prompt on tiny local models: it can be parroted literally.
+            self._whisper = WhisperModel(self.model_size, device="cpu", compute_type="int8")
+        # No initial_prompt on small local models: it can be parroted literally.
         segments, _ = self._whisper.transcribe(
-            audio, language="en",
+            cleaned_audio, language="en",
             initial_prompt=None,
             condition_on_previous_text=False,
             vad_filter=True,
@@ -508,15 +766,84 @@ class VoiceLoop(threading.Thread):
         }
         return text, stats
 
+    def _stt(self, audio) -> tuple:
+        """Transcribe post-wake/follow-up audio (Groq primary with local fallback)."""
+        from audio_prep import prep_speech
+        cleaned = prep_speech(audio, samplerate=16000)
+        groq_res = self._stt_groq(cleaned)
+        if groq_res is not None:
+            self._last_local_stt = None
+            return groq_res
+        cached = self._consume_local_stt(audio)
+        if cached is not None:
+            return cached
+        return self._stt_local(cleaned)
+
+    def _openwakeword_detect(self, audio) -> tuple[bool, str]:
+        """Run optional openWakeWord `.onnx` detector locally when configured."""
+        model_path = (getattr(config, "OPENWAKEWORD_MODEL", "") or os.getenv("OPENWAKEWORD_MODEL", "")).strip()
+        if not model_path or not os.path.exists(model_path):
+            return False, ""
+        try:
+            import numpy as _np
+            from openwakeword.model import Model as OWWModel
+        except Exception:
+            return False, ""
+
+        try:
+            if self._oww is None or self._oww_model_path != model_path:
+                try:
+                    self._oww = OWWModel(wakeword_models=[model_path], inference_framework="onnx")
+                except TypeError:
+                    self._oww = OWWModel(wakeword_model_paths=[model_path])
+                self._oww_model_path = model_path
+
+            thresh = float(os.getenv("OPENWAKEWORD_THRESHOLD", "0.5"))
+            pcm = (_np.clip(audio, -1.0, 1.0) * 32767.0).astype(_np.int16).flatten()
+            frame_sz = 1280  # 80 ms @ 16 kHz
+            for start in range(0, max(1, len(pcm)), frame_sz):
+                chunk = pcm[start:start + frame_sz]
+                if chunk.size == 0:
+                    continue
+                scores = self._oww.predict(chunk) or {}
+                for lbl, score in scores.items():
+                    if float(score) >= thresh:
+                        return True, str(lbl)
+        except Exception:
+            return False, ""
+        return False, ""
+
+    def _detect_local_wake(self, audio) -> tuple[bool, str]:
+        """100% local wake detection via Silero VAD + openWakeWord (if configured)
+        or local faster-whisper. Never invokes `_stt_groq`."""
+        import numpy as _np
+        if audio is None:
+            return False, ""
+        arr = _np.asarray(audio, dtype=_np.float32).flatten()
+        if arr.size == 0 or not self._has_speech(arr):
+            return False, ""
+
+        oww_model_path = (getattr(config, "OPENWAKEWORD_MODEL", "") or os.getenv("OPENWAKEWORD_MODEL", "")).strip()
+        if oww_model_path and os.path.exists(oww_model_path):
+            hit_oww, label = self._openwakeword_detect(arr)
+            if hit_oww:
+                return True, label
+            return False, ""
+
+        from audio_prep import prep_speech
+        cleaned_audio = prep_speech(arr, samplerate=16000)
+        raw_text, st = self._stt_local(cleaned_audio)
+        self._last_local_stt = (self._audio_key(arr), raw_text, st)
+        if not raw_text or st.get("no_speech", 0.0) > 0.90:
+            return False, ""
+        cleaned_text = _structuralize_transcript(raw_text, use_llm=False)
+        if cleaned_text and self._match_wake(cleaned_text.lower()) is not None:
+            return True, cleaned_text
+        return False, ""
+
     @staticmethod
     def _snr_db(audio) -> float:
-        """Estimate SNR (dB) from per-frame RMS percentiles.
-
-        Pure background noise sits around 1-4 dB; a real utterance is
-        typically 7-25 dB. This laptop mic runs at only ~7 dB SNR for
-        speech, so the threshold is deliberately low: it exists to catch
-        noise-only windows, not to reject quiet-but-real speech.
-        """
+        """Estimate SNR (dB) from per-frame RMS percentiles."""
         import numpy as _np
         x = _np.asarray(audio, dtype=_np.float32).flatten()
         fr = 320  # 20 ms @ 16 kHz
@@ -528,6 +855,243 @@ class VoiceLoop(threading.Thread):
         hi = float(_np.percentile(e, 90))
         return 20.0 * _np.log10(hi / lo)
 
+    def refresh_mic_if_changed(self, sd=None, *, reinit: bool = False) -> bool:
+        """Re-probe audio endpoints and refresh `_mic_cfg` when the active device changed."""
+        if sd is None:
+            import sounddevice as sd
+        if reinit and hasattr(sd, "_terminate") and hasattr(sd, "_initialize"):
+            try:
+                sd._terminate()
+                sd._initialize()
+            except Exception:
+                pass
+        device, native_sr, channels, _api, full_name, is_headset = _select_mic_candidate(sd)
+        cur = (
+            _mic_cfg.get("device"),
+            _mic_cfg.get("native_sr"),
+            _mic_cfg.get("channels"),
+            _mic_cfg.get("name"),
+            bool(_mic_cfg.get("is_headset", False)),
+        )
+        nxt = (device, native_sr, channels, full_name, is_headset)
+        if _mic_cfg["device"] != "__unset__" and cur == nxt:
+            return False
+        with _mic_lock:
+            _resolve_mic(sd, force=True)
+        _emit_hud({"mic": full_name, "headset": is_headset})
+        return True
+
+    def _handle_tts_playback_chunk(self, chunk, energy: float, threshold: float = 0.005) -> bool:
+        """Handle an audio chunk received while TTS is playing.
+
+        - Headset mode (full-duplex): VAD speech onset stops TTS immediately and
+          returns True so the caller keeps the chunk for command capture.
+        - Speaker mode (half-duplex): suspends mic capture to prevent self-echo,
+          stopping TTS only on a loud near-field emergency spike (> 0.03).
+        """
+        if is_headset_active():
+            if energy >= max(threshold, 0.004) and self._has_speech(chunk):
+                stop_speaking()
+                return True
+            return False
+        if energy > 0.03:
+            stop_speaking()
+        return False
+
+    def _handle_abort_or_control(self, cmd: str, buf: list | None = None, *, allow_sleep: bool = True) -> str | None:
+        """Handle immediate stop/cancel/shut-up and voice approval/sleep commands."""
+        cl = " ".join((cmd or "").lower().strip(" .!?,").split())
+        if not cl:
+            return None
+        if (
+            cl in self._ABORT_PHRASES
+            or any(cl.startswith(p + " ") or cl.endswith(" " + p) for p in self._ABORT_PHRASES)
+        ):
+            stop_speaking()
+            cancellation.cancel_active("user_stop")
+            self._last_cmd = 0.0
+            self._last_ans = ""
+            if buf is not None:
+                buf.clear()
+            _emit_hud({"status": "cancelled", "says": "Stopped."})
+            return "stop"
+        if allow_sleep and (
+            cl in self._SLEEP_PHRASES
+            or any(cl.startswith(p + " ") or cl.endswith(" " + p) for p in self._SLEEP_PHRASES)
+        ):
+            if self.busy or any(p in cl for p in ("never mind", "nevermind", "stop listening")):
+                stop_speaking()
+                cancellation.cancel_active("user_stop")
+            self._last_cmd = 0.0
+            if buf is not None:
+                buf.clear()
+            if not self.busy:
+                speak("Okay, I'll stop listening for now.")
+            return "sleep"
+        if cl in ("approve", "yes approve", "allow", "confirm", "yes allow"):
+            import permissions
+            ok, msg = permissions.resolve_latest_pending("approved")
+            if ok:
+                speak(msg)
+                return "approve"
+        if cl in ("deny", "reject", "no deny", "cancel approval"):
+            import permissions
+            ok, msg = permissions.resolve_latest_pending("denied")
+            if ok:
+                speak(msg)
+                return "deny"
+        return None
+
+    def _process_utterance(
+        self,
+        audio,
+        *,
+        buf: list | None = None,
+        stream=None,
+        sd=None,
+        np=None,
+        samplerate: int = 16000,
+        use_stream: bool = False,
+        barge_in: bool = False,
+    ):
+        """Process one VAD-endpointed utterance locally first; cloud STT runs only
+        after local wake fires or inside an active follow-up window."""
+        if is_muted() or audio is None:
+            return None
+        import numpy as _np
+        arr = _np.asarray(audio, dtype=_np.float32).flatten()
+        if arr.size == 0:
+            return None
+
+        snr = self._snr_db(arr)
+        if snr < 5.5:
+            print(f"[voice-debug] REJECTED (pre-gate low-SNR {snr:.1f}dB)", flush=True)
+            return None
+        if not self._has_speech(arr):
+            print("[voice-debug] REJECTED (Silero VAD: no speech)", flush=True)
+            return None
+
+        import speaker_id
+        sp = speaker_id.verify(arr, sr=samplerate)
+        if not sp["match"]:
+            print(f"[voice-debug] REJECTED ({sp['reason']})", flush=True)
+            return None
+
+        followup = self._in_conversation()
+        wake_ok = False
+        if not followup:
+            wake_ok, _local_text = self._detect_local_wake(arr)
+            if not wake_ok:
+                # Privacy rule: ambient audio never reaches _stt_groq before wake fires.
+                if not (self.busy or barge_in):
+                    return None
+                # While an agent run or barge-in is active, still inspect LOCAL STT
+                # only so bare "stop" / "cancel" / "shut up" / "approve" / "deny" works.
+                local_pair = self._consume_local_stt(arr)
+                if local_pair is None:
+                    from audio_prep import prep_speech
+                    local_pair = self._stt_local(prep_speech(arr, samplerate=samplerate))
+                local_raw, _ = local_pair
+                local_clean = _structuralize_transcript(local_raw, use_llm=False)
+                handled = self._handle_abort_or_control(local_clean, buf=buf, allow_sleep=False)
+                return {"action": handled} if handled else None
+
+        print(
+            f"[voice-debug] transcribe {len(arr) / samplerate:.1f}s ({len(arr)} samples) snr={snr:.1f}dB",
+            flush=True,
+        )
+        text, st = self._stt(arr)
+        if use_stream and stream is not None:
+            stream.trim(max_items=2)
+
+        cleaned_preview = _structuralize_transcript(text, use_llm=False) if text else ""
+        wake_hit_preview = bool(cleaned_preview and self._match_wake(cleaned_preview.lower()))
+        max_no_speech = 0.80 if wake_hit_preview else 0.72
+        min_logprob = -1.35 if wake_hit_preview else -1.05
+
+        reason = None
+        if snr < 5.5:
+            reason = f"low-SNR {snr:.1f}dB"
+        elif st.get("no_speech", 0.0) > max_no_speech:
+            reason = f"no-speech {st.get('no_speech', 0.0):.2f}"
+        elif st.get("logprob", -0.2) < min_logprob:
+            reason = f"low-logprob {st.get('logprob', -0.2):.2f}"
+        elif st.get("comp", 1.0) > 2.40:
+            reason = f"repetitive {st.get('comp', 1.0):.2f}"
+        elif st.get("speech_s", float(len(arr)) / samplerate) < 0.35:
+            reason = f"too-short {st.get('speech_s', 0.0):.2f}s"
+        elif not self._is_real_speech(cleaned_preview or text):
+            reason = "implausible"
+
+        if reason:
+            print(f"[voice-debug] REJECTED ({reason}): {text!r}", flush=True)
+            if text and snr >= 5.5 and len(arr) >= samplerate * 1.5 and reason != "implausible":
+                _emit_hud({"status": "idle", "heard": "🔇 didn't catch that (noisy)"})
+            return None
+
+        text = _structuralize_transcript(text)
+        self._recent_clips.append(arr)
+        if len(self._recent_clips) > 3:
+            self._recent_clips.pop(0)
+        print(f"[voice-debug] heard ({st.get('backend', 'stt')}): {text!r}", flush=True)
+        _emit_hud({"status": "idle", "heard": text})
+
+        low = text.lower()
+        hit = self._match_wake(low)
+        if not hit and not followup and not wake_ok:
+            return None
+        if hit:
+            cmd = hit["cmd_from_text"](low)
+        else:
+            cmd = low.strip(" ,.!?")
+            if not wake_ok and self._is_ambient_chatter(cmd):
+                print(f"[voice-debug] ignored ambient follow-up: {cmd!r}", flush=True)
+                return None
+
+        if cmd and len(cmd.split()) <= 2 and self._match_wake(cmd):
+            cmd = ""
+        if not cmd:
+            if sd is None or np is None:
+                return None
+            speak("Yes?")
+            cmd = self._record_command(sd, np, samplerate, stream=stream if use_stream else None)
+        if not cmd:
+            return None
+
+        handled = self._handle_abort_or_control(cmd, buf=buf, allow_sleep=True)
+        if handled is not None:
+            return {"action": handled}
+
+        cl = cmd.lower()
+        if not self.busy and sd is not None and np is not None:
+            if any(p in cl for p in ("enroll my voice", "only listen to my voice", "remember my voice")):
+                speak("Recording a quick voice sample. Keep speaking for 4 seconds.")
+                sample = self._record_command_audio(
+                    sd, np, samplerate, stream=stream if use_stream else None, max_s=4.5
+                )
+                clips = list(self._recent_clips[-2:]) + ([sample] if sample.size else [])
+                res = speaker_id.enroll_samples(clips, sr=samplerate)
+                speak(
+                    "Your voiceprint is saved. I will now ignore other voices."
+                    if res.get("ok") else res.get("error", "Enrollment failed.")
+                )
+                return {"action": "enroll"}
+            if any(p in cl for p in ("clear my voice", "disable speaker lock", "listen to anyone", "clear voiceprint")):
+                speak(speaker_id.clear())
+                return {"action": "clear_voice"}
+
+        if self.busy:
+            speak("Still working on the previous command. Say approve, deny, or stop.")
+            return {"action": "busy"}
+
+        had_wake = bool(hit or wake_ok)
+        if had_wake:
+            self._extend_conversation()
+        print(f"[voice] command: {cmd}")
+        speak("On it.")
+        self._dispatch_agent(cmd, buf if buf is not None else [], had_wake=had_wake)
+        return {"action": "dispatch", "cmd": cmd}
+
     def run(self):
         try:
             import numpy as np
@@ -538,13 +1102,14 @@ class VoiceLoop(threading.Thread):
 
         samplerate = 16000
         frame = int(samplerate * 0.5)   # 0.5 s capture chunks
-        window_s = 8.0                  # cap utterance window so CPU STT never lags far behind real time
+        window_s = self.WINDOW_S        # 12.0 s max utterance window
         noise_floor = 0.0030
         threshold = 0.0050
         keep = max(1, int(window_s / 0.5))
 
         print(f"[voice] STT={active_stt_label()} | wake words: {config.WAKE_WORDS}")
         self._start_kill_switch()
+        self._start_mmdevice_watcher()
         stream = _RingAudioStream(sd, np, samplerate=samplerate, chunk_s=0.5)
         use_stream = stream.start()
         if not use_stream:
@@ -554,21 +1119,56 @@ class VoiceLoop(threading.Thread):
         quiet = 0                       # consecutive below-threshold chunks
         endpoint = False                # True when utterance is complete
         was_speaking = False
+        last_mic_check = time.monotonic()
+
         while True:
             try:
+                if is_muted():
+                    if use_stream:
+                        stream.flush()
+                    buf.clear()
+                    speech.clear()
+                    quiet = 0
+                    endpoint = False
+                    time.sleep(0.1)
+                    continue
+
+                now = time.monotonic()
+                if self._mic_dirty.is_set() or (use_stream and not stream.active):
+                    self._mic_dirty.clear()
+                    if use_stream:
+                        stream.stop()
+                    self.refresh_mic_if_changed(sd, reinit=True)
+                    if use_stream:
+                        use_stream = stream.start()
+                    last_mic_check = now
+                elif now - last_mic_check >= 5.0:
+                    last_mic_check = now
+                    if self.refresh_mic_if_changed(sd, reinit=False) and use_stream:
+                        stream.stop()
+                        use_stream = stream.start()
+
                 chunk = stream.read(timeout=1.0) if use_stream else _capture(sd, np, samplerate, frame)
                 if chunk is None:
+                    if use_stream and not stream.active:
+                        self._mic_dirty.set()
                     continue
                 energy = float(np.abs(chunk).mean())
-                # If speaking: allow barge-in on loud speech and skip self-echo
+
                 if _tts_lock.locked():
                     was_speaking = True
-                    if use_stream and energy > 0.025:
-                        stop_speaking()
+                    if use_stream and self._handle_tts_playback_chunk(chunk, energy, threshold):
+                        self._barge_in_pending = True
+                        was_speaking = False
+                        speech.append(chunk)
+                        quiet = 0
+                        endpoint = False
+                        continue
                     speech.clear()
                     quiet = 0
                     endpoint = False
                     continue
+
                 if was_speaking:
                     was_speaking = False
                     if use_stream:
@@ -578,8 +1178,7 @@ class VoiceLoop(threading.Thread):
                     quiet = 0
                     endpoint = False
                     continue
-                # track the ambient noise floor (fast down, very slow up) and
-                # gate relative to it instead of a fixed constant
+
                 if energy < noise_floor:
                     noise_floor = 0.85 * noise_floor + 0.15 * energy
                 else:
@@ -590,185 +1189,58 @@ class VoiceLoop(threading.Thread):
                     buf.pop(0)
                 if not buf:
                     continue
-                # live energy to HUD
-                try:
-                    import agent_brain
-                    en_vals = [en for _, en in buf]
-                    mx = max(en_vals) if en_vals else 0.0
-                    agent_brain._speak("hud", __import__("json").dumps({"status":"idle","energy":mx}))
-                except Exception:
-                    pass
-                en_vals = [en for _, en in buf]
-                pk = max(en_vals) if en_vals else 0.0
-                if pk >= 0.0015:        # debug: show any non-trivial energy
-                    print(f"[voice-debug] peak={pk:.4f} thr={threshold} "
-                          f"{'PASS' if pk >= threshold else 'gate'}", flush=True)
 
-                # --- VAD endpointing: transcribe only AFTER the utterance ENDS ---
-                # (the old code transcribed the instant energy crossed the gate —
-                #  ~0.5s into the sentence — so "what can you do for me" was cut
-                #  off and lost. Now we accumulate until 1.5s of trailing silence
-                #  or the window fills, then transcribe the COMPLETE phrase.)
+                en_vals = [en for _, en in buf]
+                mx = max(en_vals) if en_vals else 0.0
+                _emit_hud({"status": "idle", "energy": mx})
+                if mx >= 0.0015:
+                    print(
+                        f"[voice-debug] peak={mx:.4f} thr={threshold} "
+                        f"{'PASS' if mx >= threshold else 'gate'}",
+                        flush=True,
+                    )
+
                 if energy >= threshold:
                     speech.append(chunk)
                     quiet = 0
-                    if len(speech) >= keep:     # long/continuous speech — force cut
+                    if len(speech) >= keep:
                         endpoint = True
                 elif speech:
-                    speech.append(chunk)        # keep trailing silence as context
+                    speech.append(chunk)
                     quiet += 1
-                    if quiet >= 2:              # 1.0 s of silence = done speaking
+                    if quiet >= self.SILENCE_CHUNKS:   # 1.5 s trailing silence
                         endpoint = True
 
                 if not endpoint:
                     continue
                 audio = np.concatenate(speech).flatten()
-                speech.clear()              # consume utterance ONCE
+                speech.clear()
                 quiet = 0
                 endpoint = False
-                snr = self._snr_db(audio)
-                if snr < 5.5:
-                    print(f"[voice-debug] REJECTED (pre-gate low-SNR {snr:.1f}dB)", flush=True)
-                    continue
-                if not self._has_speech(audio):
-                    print(f"[voice-debug] REJECTED (Silero VAD: no speech)", flush=True)
-                    continue
-                import speaker_id
-                sp = speaker_id.verify(audio, sr=samplerate)
-                if not sp["match"]:
-                    print(f"[voice-debug] REJECTED ({sp['reason']})", flush=True)
-                    continue
-                print(f"[voice-debug] transcribe {len(audio)/samplerate:.1f}s "
-                      f"({len(audio)} samples) snr={snr:.1f}dB", flush=True)
-                text, st = self._stt(audio)
-                if use_stream:
-                    stream.trim(max_items=2)
-                # Fast deterministic phonetic cleanup before wake check so noisy
-                # wake hits ("Are we open youtube?") aren't dropped unnecessarily.
-                cleaned_preview = _structuralize_transcript(text, use_llm=False) if text else ""
-                wake_hit_preview = bool(cleaned_preview and self._match_wake(cleaned_preview.lower()))
-                max_no_speech = 0.80 if wake_hit_preview else 0.72
-                min_logprob = -1.35 if wake_hit_preview else -1.05
-                # --- combined noise/hallucination rejection -----------------
-                reason = None
-                if snr < 5.5:
-                    reason = f"low-SNR {snr:.1f}dB"
-                elif st["no_speech"] > max_no_speech:
-                    reason = f"no-speech {st['no_speech']:.2f}"
-                elif st["logprob"] < min_logprob:
-                    reason = f"low-logprob {st['logprob']:.2f}"
-                elif st["comp"] > 2.40:
-                    reason = f"repetitive {st['comp']:.2f}"
-                elif st["speech_s"] < 0.35:
-                    reason = f"too-short {st['speech_s']:.2f}s"
-                elif not self._is_real_speech(cleaned_preview or text):
-                    reason = "implausible"
-                if reason:
-                    print(f"[voice-debug] REJECTED ({reason}): {text!r}", flush=True)
-                    # Only show "didn't catch that" on genuine multi-word low-confidence
-                    # attempts, never on brief 1-word fillers like "Hi" or "Um".
-                    if text and snr >= 5.5 and len(audio) >= samplerate * 1.5 and reason != "implausible":
-                        try:
-                            import agent_brain, json as _j
-                            agent_brain._speak("hud", _j.dumps({
-                                "status": "idle",
-                                "heard": "🔇 didn't catch that (noisy)",
-                            }))
-                        except Exception:
-                            pass
-                    continue
-                text = _structuralize_transcript(text)
-                self._recent_clips.append(audio)
-                if len(self._recent_clips) > 3:
-                    self._recent_clips.pop(0)
-                print(f"[voice-debug] heard ({st.get('backend', 'stt')}): {text!r}", flush=True)
-                try:
-                    import agent_brain, json as _j
-                    agent_brain._speak("hud", _j.dumps({"status":"idle","heard":text}))
-                except Exception:
-                    pass
-                low = text.lower()
-                hit = self._match_wake(low)
-                followup = self._in_conversation()
-                if not hit and not followup:
-                    continue
-                if hit:
-                    cmd = hit["cmd_from_text"](low)
-                else:
-                    cmd = low.strip(" ,.!?")   # conversation-mode follow-up
-                    if self._is_ambient_chatter(cmd):
-                        print(f"[voice-debug] ignored ambient follow-up: {cmd!r}", flush=True)
-                        continue
-                # a "command" that is just the wake word repeated (Whisper heard
-                # "Aarvi. Aarvi." -> cmd became "aarvi") is NOT a real request;
-                # prompt for the actual command instead of guessing.
-                if cmd and len(cmd.split()) <= 2 and self._match_wake(cmd):
-                    cmd = ""
-                if not cmd:
-                    # Only prompt if we're in conversation or it clearly addressed us.
-                    # A stray "Aarvi" alone shouldn't always trigger "hmm?".
-                    speak("Yes?")
-                    cmd = self._record_command(sd, np, samplerate, stream=stream if use_stream else None)
-                if not cmd:
-                    continue
-                # stop phrases
-                stopphr = {
-                    "thanks", "thank you", "that's all", "thats all",
-                    "stop", "stop listening", "go to sleep", "sleep",
-                    "bye", "goodbye", "done", "never mind", "nevermind",
-                    "cancel", "shut up",
-                }
-                cl = cmd.lower()
-                if cl in stopphr or any(cl.startswith(p + " ") or cl.endswith(" " + p) for p in stopphr):
-                    self._last_cmd = 0
-                    speak("Okay, I'll stop listening for now.")
-                    buf.clear()
-                    continue
-                if any(p in cl for p in ("enroll my voice", "only listen to my voice", "remember my voice")):
-                    speak("Recording a quick voice sample. Keep speaking for 4 seconds.")
-                    sample = self._record_command_audio(sd, np, samplerate, stream=stream if use_stream else None, max_s=4.5)
-                    clips = list(self._recent_clips[-2:]) + ([sample] if sample.size else [])
-                    res = speaker_id.enroll_samples(clips, sr=samplerate)
-                    speak("Your voiceprint is saved. I will now ignore other voices." if res.get("ok") else res.get("error", "Enrollment failed."))
-                    continue
-                if any(p in cl for p in ("clear my voice", "disable speaker lock", "listen to anyone", "clear voiceprint")):
-                    speak(speaker_id.clear())
-                    continue
-                # Fast-path voice approval/denial so blocked high-risk tools
-                # can be approved by voice without deadlocking
-                norm_cmd = cl.strip(" .!?")
-                if norm_cmd in ("approve", "yes approve", "allow", "confirm", "yes allow"):
-                    import permissions
-                    ok, msg = permissions.resolve_latest_pending("approved")
-                    if ok:
-                        speak(msg)
-                        continue
-                if norm_cmd in ("deny", "reject", "no deny", "cancel approval"):
-                    import permissions
-                    ok, msg = permissions.resolve_latest_pending("denied")
-                    if ok:
-                        speak(msg)
-                        continue
-
-                if self.busy:
-                    speak("Still working on the previous command. Say approve or deny if prompted.")
-                    continue
-
-                if hit:
-                    self._extend_conversation()
-                print(f"[voice] command: {cmd}")
-                speak("On it.")
-                self._dispatch_agent(cmd, buf, had_wake=bool(hit))
+                barge_in = self._barge_in_pending
+                self._barge_in_pending = False
+                self._process_utterance(
+                    audio,
+                    buf=buf,
+                    stream=stream if use_stream else None,
+                    sd=sd,
+                    np=np,
+                    samplerate=samplerate,
+                    use_stream=use_stream,
+                    barge_in=barge_in,
+                )
             except KeyboardInterrupt:
                 if use_stream:
                     stream.stop()
                 return
             except Exception as e:
                 print(f"[voice] loop error: {e}")
+                self._mic_dirty.set()
+                time.sleep(0.2)
 
     def _dispatch_agent(self, cmd: str, buf: list, had_wake: bool = True):
         """Run agent_brain on a worker thread so VoiceLoop stays responsive for
-        voice approvals ('approve'/'deny') and barge-in."""
+        voice approvals ('approve'/'deny'), 'stop'/'cancel', and barge-in."""
         self.busy = True
 
         def _worker():
@@ -776,20 +1248,22 @@ class VoiceLoop(threading.Thread):
             try:
                 import agent_brain
                 result = agent_brain.run_agent(cmd, channel="voice")
+                if result.get("cancelled"):
+                    self._last_cmd = 0.0
+                    self._last_ans = ""
+                    return
                 ans = (result.get("summary") or "").strip()
                 if ans and ans.lower() == last_ans.lower() and len(ans) > 10:
                     speak("Seems like I'm looping — starting fresh.")
-                    self._last_cmd = 0
+                    self._last_cmd = 0.0
                     self._last_ans = ""
                     buf.clear()
                     return
                 self._last_ans = ans.lower()
-                # Only keep follow-up window open if Aarvi asked a question
-                # or the user explicitly woke her; otherwise return to passive mode soon.
                 if ans.endswith("?"):
                     self._extend_conversation()
                 elif not had_wake:
-                    self._last_cmd = 0
+                    self._last_cmd = 0.0
                 speak(ans)
             except Exception as e:
                 print(f"[voice] agent error: {e}")
@@ -797,7 +1271,9 @@ class VoiceLoop(threading.Thread):
             finally:
                 self.busy = False
 
-        threading.Thread(target=_worker, daemon=True, name="voice-agent").start()
+        t = threading.Thread(target=_worker, daemon=True, name="voice-agent")
+        t.start()
+        return t
 
     @staticmethod
     def _is_ambient_chatter(cmd: str) -> bool:
@@ -806,8 +1282,10 @@ class VoiceLoop(threading.Thread):
         t = (cmd or "").strip().lower().strip(".,!?")
         if not t:
             return True
-        allow_short = {"yes", "no", "yeah", "yep", "nope", "approve", "deny",
-                       "allow", "reject", "stop", "cancel", "thanks", "bye", "done"}
+        allow_short = {
+            "yes", "no", "yeah", "yep", "nope", "approve", "deny",
+            "allow", "reject", "stop", "cancel", "thanks", "bye", "done",
+        }
         words = t.split()
         if len(words) <= 2 and t not in allow_short:
             return True
@@ -820,7 +1298,7 @@ class VoiceLoop(threading.Thread):
 
     @staticmethod
     def _has_speech(audio) -> bool:
-        """Silero VAD pre-filter via faster-whisper before running Whisper STT."""
+        """Silero VAD pre-filter via faster-whisper before running STT."""
         try:
             from audio_prep import prep_speech
             from faster_whisper.vad import VadOptions, get_speech_timestamps
@@ -834,10 +1312,6 @@ class VoiceLoop(threading.Thread):
         except Exception:
             return True
 
-    # Whisper hallucination filter: on near-silent / noisy audio, Whisper loves
-    # to emit "What?", "Thanks for watching", "you", "So", "Okay. Okay. Okay."
-    # or just the assistant's name. Only pass through text that looks like a
-    # real utterance (enough words, or contains the wake word with more after it).
     _HALLUCINATIONS = {
         "what", "what?", "what.", "what's", "huh", "hm", "hmm", "you", "you.",
         "so", "so.", "okay", "okay.", "ok", "ok.", "thank you", "thanks for watching",
@@ -846,8 +1320,6 @@ class VoiceLoop(threading.Thread):
         "you're welcome", "bye", "bye.",
         "hello", "hi", "hi.", "yes", "no", "mm", "um", "uh", "ah", "oh",
         "let's go", "let's go.", "one more", "let me see", "let's see what's going on here.",
-        # Observed on this laptop's noisy mic (7 dB SNR) — Whisper invents
-        # these fluent stock phrases out of room rumble.
         "what's that", "what's that?", "what's that.", "what's up",
         "i'll be right back", "i'll be right back.", "good afternoon",
         "yes sir", "yes sir?", "yes sir.", "thank you very much",
@@ -859,17 +1331,13 @@ class VoiceLoop(threading.Thread):
             return False
         if t in self._HALLUCINATIONS:
             return False
-        # normalize words by stripping punctuation so "I, I, I, I" or
-        # "What? What?" collapse to repeated tokens and get rejected below.
         words = [w.strip(".,!?\"'") for w in t.split()]
         words = [w for w in words if w]
         if not words:
             return False
-        # a lone word is almost never a real command (except the wake word alone,
-        # which the loop turns into a "Yes?" prompt — that's handled downstream).
-        if len(words) == 1 and words[0] not in {w.split()[-1] for w in config.WAKE_WORDS}:
+        wake_tails = {w.split()[-1] for w in config.WAKE_WORDS}
+        if len(words) == 1 and words[0] not in wake_tails and words[0] not in self._CONTROL_WORDS:
             return False
-        # reject repetitive junk: "Okay. Okay. Okay.", "I, I, I, I", "What? What?"
         uniq = len(set(words))
         if uniq == 1 and len(words) >= 2:
             return False
@@ -877,8 +1345,6 @@ class VoiceLoop(threading.Thread):
             return False
         return True
 
-    # ---- wake-word match with fuzzy fallback (whisper often mangles names:
-    # "aarvi" may come back as "avi", "arvi", "aarvie" ...) ----
     @staticmethod
     def _match_wake(low: str):
         import difflib
@@ -889,6 +1355,11 @@ class VoiceLoop(threading.Thread):
                 def _exact_cmd(t, start=m.start(), end=m.end()):
                     before = t[:start].strip(" ,.!?")
                     after = t[end:].strip(" ,.!?")
+                    if not after and before and all(
+                        tok in {"hey", "ok", "okay", "hi", "come", "on", "please"}
+                        for tok in before.split()
+                    ):
+                        return ""
                     return after or before
                 return {"word": w, "cmd_from_text": _exact_cmd}
         words = low.replace(",", " ").split()
@@ -899,53 +1370,95 @@ class VoiceLoop(threading.Thread):
                 if clean_tw and difflib.SequenceMatcher(None, key, clean_tw).ratio() >= 0.75:
                     def _cmd_from_text(t, matched=clean_tw):
                         cmd = re.sub(rf"(?<!\w){re.escape(matched)}(?!\w)", "", t, count=1)
-                        for prefix in ("hey", "ok", "okay", "hi", "please"):
+                        for prefix in ("come on", "hey", "ok", "okay", "hi", "please"):
                             if cmd.strip().startswith(prefix + " "):
                                 cmd = cmd.strip()[len(prefix):]
                         return cmd.strip(" ,.!?")
                     return {"word": w, "cmd_from_text": _cmd_from_text}
         return None
 
-    # ---- conversation mode: short follow-up window (never locks mic forever) ----
-    _CONVERSATION_TIMEOUT = int(__import__("os").getenv("VOICE_FOLLOWUP_SECONDS", "20"))
-
     def _in_conversation(self) -> bool:
-        import time
         return time.time() - getattr(self, "_last_cmd", 0) < self._CONVERSATION_TIMEOUT
 
     def _extend_conversation(self):
-        import time
         self._last_cmd = time.time()
 
-    # ---- kill switch: Ctrl+Shift+Q instantly stops the mic + agent ----
     def _start_kill_switch(self):
-        import threading as th
+        """Register Ctrl+Shift+Q emergency kill switch and Win+Alt+M mic mute toggle."""
 
         def _kill():
-            import os
             print("[voice] KILL SWITCH hit — voice disabled, agent halted.")
-            speak("Shutting down voice.")
+            stop_speaking()
+            cancellation.cancel_active("kill_switch")
             config.VOICE_ENABLED = False
-            os._exit(0)  # emergency: kill every thread including the agent
+            os._exit(0)
 
         def _watch():
             try:
                 from pynput import keyboard
-                with keyboard.GlobalHotKeys({"<ctrl>+<shift>+q": _kill}) as lsn:
+                mute_hotkey = getattr(config, "VOICE_MUTE_HOTKEY", "<cmd>+<alt>+m") or "<cmd>+<alt>+m"
+                with keyboard.GlobalHotKeys({
+                    "<ctrl>+<shift>+q": _kill,
+                    mute_hotkey: toggle_mute,
+                }) as lsn:
                     lsn.join()
             except Exception as e:
-                print(f"[voice] kill switch unavailable: {e}")
+                print(f"[voice] hotkeys unavailable: {e}")
 
-        th.Thread(target=_watch, daemon=True).start()
+        threading.Thread(target=_watch, daemon=True, name="voice-hotkeys").start()
 
-    # ---- barge-in: if the user talks while JARVIS speaks, cut the speech ----
-    def _start_barge_in(self):
-        import threading as th
+    def _start_mmdevice_watcher(self):
+        """Subscribe to Windows MMDevice notifications to flag Bluetooth/USB mic hot-swaps."""
+        dirty = self._mic_dirty
 
         def _watch():
             try:
-                import time
+                import comtypes
+                import pythoncom
+                from comtypes import COMObject
+                from pycaw.pycaw import IMMDeviceEnumerator, IMMNotificationClient
+                from pycaw.constants import CLSID_MMDeviceEnumerator
+            except Exception:
+                return
 
+            class _Client(COMObject):
+                _com_interfaces_ = [IMMNotificationClient]
+
+                def OnDeviceStateChanged(self, pwstrDeviceId, dwNewState):
+                    dirty.set()
+
+                def OnDeviceAdded(self, pwstrDeviceId):
+                    dirty.set()
+
+                def OnDeviceRemoved(self, pwstrDeviceId):
+                    dirty.set()
+
+                def OnDefaultDeviceChanged(self, flow, role, pwstrDefaultDeviceId):
+                    dirty.set()
+
+                def OnPropertyValueChanged(self, pwstrDeviceId, key):
+                    return 0
+
+            try:
+                pythoncom.CoInitialize()
+                enum = comtypes.CoCreateInstance(
+                    CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_ALL
+                )
+                client = _Client()
+                enum.RegisterEndpointNotificationCallback(client)
+                while True:
+                    pythoncom.PumpWaitingMessages()
+                    time.sleep(0.25)
+            except Exception:
+                return
+
+        threading.Thread(target=_watch, daemon=True, name="voice-mmdevice").start()
+
+    def _start_barge_in(self):
+        """Fallback barge-in watcher when continuous InputStream is unavailable."""
+
+        def _watch():
+            try:
                 import numpy as np
                 import sounddevice as sd
             except Exception:
@@ -953,27 +1466,27 @@ class VoiceLoop(threading.Thread):
             frame = 8000
             while True:
                 try:
-                    if not _tts_lock.locked():
-                        # idle
+                    if not _tts_lock.locked() or is_muted():
                         time.sleep(0.1)
                         continue
                     chunk = _capture(sd, np, 16000, frame, timeout=0.1)
                     if chunk is None:
                         continue
-                    loud = float(np.abs(chunk).mean()) > 0.02
-                    if loud:
-                        stop_speaking()
+                    energy = float(np.abs(chunk).mean())
+                    self._handle_tts_playback_chunk(chunk, energy, threshold=0.005)
                 except Exception:
                     return
 
-        th.Thread(target=_watch, daemon=True).start()
+        threading.Thread(target=_watch, daemon=True, name="voice-barge-in").start()
 
     def _record_command_audio(self, sd, np, samplerate, stream=None, max_s: float = 20.0):
         frame = int(samplerate * 0.5)
-        silence_frames, max_frames = 3, max(2, int(max_s / 0.5))
+        silence_frames, max_frames = self.SILENCE_CHUNKS, max(2, int(max_s / 0.5))
         quiet = 0
         buf = []
         for _ in range(max_frames):
+            if is_muted():
+                break
             chunk = stream.read(timeout=1.0) if stream is not None else _capture(sd, np, samplerate, frame)
             if chunk is None:
                 break
@@ -987,21 +1500,24 @@ class VoiceLoop(threading.Thread):
         return np.concatenate(buf).flatten() if buf else np.array([])
 
     def _record_command(self, sd, np, samplerate, stream=None) -> str:
-        import time
         deadline = time.time() + 1.5
         while _tts_lock.locked() and time.time() < deadline:
             time.sleep(0.05)
         if stream is not None:
             stream.flush()
         audio = self._record_command_audio(sd, np, samplerate, stream=stream, max_s=15.0)
-        if audio.size == 0:
+        if audio.size == 0 or is_muted():
             return ""
         if self._snr_db(audio) < 5.5 or not self._has_speech(audio):
             return ""
         text, st = self._stt(audio)
         if stream is not None:
             stream.trim(max_items=2)
-        if st["no_speech"] > 0.72 or st["logprob"] < -1.05 or st["speech_s"] < 0.35:
+        if (
+            st.get("no_speech", 0.0) > 0.72
+            or st.get("logprob", -0.2) < -1.05
+            or st.get("speech_s", float(len(audio)) / samplerate) < 0.35
+        ):
             return ""
         text = _structuralize_transcript(text)
         return text if self._is_real_speech(text) else ""

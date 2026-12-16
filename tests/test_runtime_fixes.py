@@ -363,7 +363,7 @@ def test_transcript_structuralizer_and_backend_labels(monkeypatch):
     import voice_service
 
     repaired = voice_service._structuralize_transcript(
-        "Um, hey r v check grog inside my vice-agent", use_llm=False
+        "Um, hey aarvie check grog inside my vice-agent", use_llm=False
     )
     assert repaired.lower().startswith(f"hey {config.ASSISTANT_NAME}")
     assert "Groq" in repaired
@@ -408,8 +408,9 @@ def test_speaker_id_enrollment_and_chatter_filter(tmp_path, monkeypatch):
     assert voice_service.VoiceLoop._is_ambient_chatter("like") is True
     assert voice_service.VoiceLoop._is_ambient_chatter("open spotify and play music") is False
 
-    # Phonetic wake repair handles "Are we start..." -> "hey aarvi start..."
-    assert voice_service._structuralize_transcript("Are we start a wake up?", use_llm=False).lower().startswith("hey aarvi")
+    # Phonetic wake repair handles "Aarvie start..." -> "hey aarvi start..." (and ignores "Are we")
+    assert voice_service._structuralize_transcript("Aarvie start a wake up?", use_llm=False).lower().startswith("hey aarvi")
+    assert voice_service._structuralize_transcript("Are we going out today?", use_llm=False) == "Are we going out today?"
 
     # Universal Windows app discovery handles missing apps cleanly without crashing
     monkeypatch.setattr(desktop_controller, "_list_windows_apps", lambda: [
