@@ -489,6 +489,11 @@ DOMAIN_GROUPS: list[tuple[tuple[str, ...], set[str]]] = [
          "read whatsapp", "recent whatsapp", "group chat"),
         {"whatsapp_send", "whatsapp_read_recent"},
     ),
+    (
+        ("email", "gmail", "outlook", "mail", "inbox", "unread"),
+        {"email_configure", "email_list_unread", "email_read",
+         "email_search", "email_send"},
+    ),
 ]
 
 
