@@ -24,4 +24,6 @@ cryptography>=42.0
 playwright>=1.45; python_version >= "3.9"
 watchdog>=4.0
 pyyaml>=6.0
+pypdf>=5.0
+send2trash>=1.8
 pytest

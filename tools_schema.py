@@ -494,6 +494,20 @@ DOMAIN_GROUPS: list[tuple[tuple[str, ...], set[str]]] = [
         {"email_configure", "email_list_unread", "email_read",
          "email_search", "email_send"},
     ),
+    (
+        ("file", "files", "folder", "directory", "pdf", "doc", "document",
+         "downloads", "organize", "trash", "recycle"),
+        {"files_search", "files_read", "files_write", "files_move",
+         "files_trash", "files_organize_downloads"},
+    ),
+    (
+        ("media", "play", "pause", "next track", "previous track", "skip",
+         "song", "music", "spotify", "brightness", "dim",
+         "lock screen", "lock my screen", "lock the screen",
+         "lock pc", "lock computer", "lock workstation"),
+        {"media_control", "system_brightness", "system_lock_screen",
+         "desktop_volume"},
+    ),
 ]
 
 
