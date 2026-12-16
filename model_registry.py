@@ -1,6 +1,7 @@
 """Config-driven model registry, live endpoint discovery, token bucket, and 429 circuit breaker."""
 
 from dataclasses import dataclass
+import http.client
 import json
 import os
 import socket
@@ -171,7 +172,7 @@ def _fetch_groq_models(groq_key: str) -> set[str]:
             for item in (payload.get("data") or [])
             if isinstance(item, dict) and item.get("id")
         }
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError):
         return set()
 
 
@@ -188,7 +189,7 @@ def _fetch_ollama_models(ollama_url: str) -> set[str]:
             for item in (payload.get("models") or [])
             if isinstance(item, dict) and item.get("name")
         }
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError):
         return set()
 
 
@@ -273,8 +274,31 @@ def get_snapshot() -> dict[str, list[str]]:
     return {k: list(v) for k, v in cfg["aliases"].items()}
 
 
-def status_snapshot() -> dict[str, Any]:
+def refresh_ollama(ollama_url: str | None = None) -> set[str]:
+    """Probe live Ollama `/api/tags`, refresh discovery state, and keep live snapshot in sync."""
+    global _live_snapshot, _discovered_ollama
+
+    eff_ollama_url = config.OLLAMA_URL if ollama_url is None else ollama_url
+    ollama_models = _fetch_ollama_models(eff_ollama_url)
+    cfg = load_models_config()
+
+    with _state_lock:
+        _discovered_ollama = set(ollama_models)
+        if _has_refreshed:
+            _live_snapshot = {
+                alias: [
+                    c for c in candidates
+                    if _is_candidate_live(c, _discovered_groq, _discovered_ollama)
+                ]
+                for alias, candidates in cfg["aliases"].items()
+            }
+    return set(ollama_models)
+
+
+def status_snapshot(*, refresh_ollama_live: bool = False) -> dict[str, Any]:
     """Return full registry + discovery + circuit-breaker status for `/health`."""
+    if refresh_ollama_live:
+        refresh_ollama(config.OLLAMA_URL)
     aliases = get_snapshot()
     with _state_lock:
         refreshed = _has_refreshed
@@ -299,6 +323,7 @@ def reset_registry() -> None:
     global _has_refreshed, _live_snapshot, _discovered_groq, _discovered_ollama, _last_refresh_ts
     global _default_cb, _default_client
     with _state_lock:
+        old_client = _default_client
         _has_refreshed = False
         _live_snapshot = {}
         _discovered_groq = set()
@@ -306,6 +331,8 @@ def reset_registry() -> None:
         _last_refresh_ts = 0.0
         _default_cb = None
         _default_client = None
+    if old_client is not None:
+        old_client.close()
 
 
 class TokenBucket:
@@ -572,6 +599,7 @@ class ProviderClient:
         *,
         groq_key: str | None = None,
         ollama_url: str | None = None,
+        local_only: bool | None = None,
         circuit_breaker: CircuitBreaker | None = None,
         buckets: dict[str, TokenBucket] | None = None,
         on_local_fallback: Callable[[str], None] | None = None,
@@ -582,8 +610,11 @@ class ProviderClient:
     ):
         self._groq_key = groq_key
         self._ollama_url = ollama_url
+        self._local_only = local_only
         self._clock = clock or time.monotonic
         self._client_factory = client_factory or _default_openai_client
+        self._clients_lock = threading.Lock()
+        self._clients: dict[tuple[str, str, float], Any] = {}
 
         behavior = load_models_config()["behavior"]
         self._max_retries = int(behavior["max_retries"] if max_retries is None else max_retries)
@@ -626,6 +657,34 @@ class ProviderClient:
     def ollama_url(self) -> str:
         return normalize_ollama_url(config.OLLAMA_URL if self._ollama_url is None else self._ollama_url)
 
+    @property
+    def local_only(self) -> bool:
+        if self._local_only is not None:
+            return self._local_only
+        return getattr(config, "LLM_PROVIDER", "auto") == "ollama"
+
+    def _get_client(self, api_key: str, base_url: str, timeout: float) -> Any:
+        key = (api_key, base_url, float(timeout))
+        with self._clients_lock:
+            client = self._clients.get(key)
+            if client is None:
+                client = self._client_factory(api_key, base_url, float(timeout))
+                self._clients[key] = client
+            return client
+
+    def close(self) -> None:
+        """Close and clear all pooled provider clients."""
+        with self._clients_lock:
+            clients = list(self._clients.values())
+            self._clients.clear()
+        for client in clients:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
     def _bucket_for(self, alias: str) -> TokenBucket:
         if alias not in self._buckets:
             self._buckets[alias] = TokenBucket(rpm=30.0, tpm=6000.0, clock=self._clock)
@@ -645,7 +704,7 @@ class ProviderClient:
         timeout: float,
         extra_body: dict | None = None,
     ) -> tuple[dict[str, Any], dict[str, int]]:
-        client = self._client_factory(api_key, base_url, timeout)
+        client = self._get_client(api_key, base_url, timeout)
         kwargs: dict[str, Any] = {"model": model, "messages": messages}
         if tools:
             kwargs["tools"] = tools
@@ -723,6 +782,8 @@ class ProviderClient:
         messages: list,
         tools: list | None = None,
         cancel_token: cancellation.CancellationToken | None = None,
+        *,
+        local_only: bool = False,
     ) -> tuple[dict[str, Any], str, dict[str, int]]:
         """Execute a completion on `alias`, handling retries, 429 fallback, and local Ollama."""
         tok = cancel_token if cancel_token is not None else cancellation.current_token()
@@ -736,9 +797,10 @@ class ProviderClient:
         cloud_candidates = [c for c in candidates if not c.startswith(("ollama:", "local:"))]
         ollama_candidates = [c for c in candidates if c.startswith("ollama:")]
         timeout = self._timeout_for(alias)
+        force_local = self.local_only or local_only
         last_err: ProviderError | None = None
 
-        if cloud_candidates and self.groq_key and self.circuit_breaker.can_try_cloud(alias):
+        if not force_local and cloud_candidates and self.groq_key and self.circuit_breaker.can_try_cloud(alias):
             res_msg, res_backend_or_err, res_usage_or_rl, bucket_limited = self._try_cloud_candidates(
                 alias, cloud_candidates, messages, tools, timeout, tok
             )
@@ -750,7 +812,9 @@ class ProviderClient:
                 self.circuit_breaker.record_rate_limit(alias, reason="RATE_LIMITED")
             elif not bucket_limited and last_err is not None:
                 self.circuit_breaker.record_cloud_failure(alias, reason=last_err.kind)
-        elif cloud_candidates and not self.groq_key and not ollama_candidates:
+        elif force_local and not ollama_candidates:
+            last_err = ProviderError("UNAVAILABLE", f"No live Ollama model available for '{alias}'")
+        elif not force_local and cloud_candidates and not self.groq_key and not ollama_candidates:
             last_err = ProviderError("UNAVAILABLE", f"GROQ_API_KEY not configured for '{alias}'")
 
         local_tools = list(tools)[: self._ollama_max_tools] if tools else None
@@ -782,11 +846,11 @@ class ProviderClient:
         candidates = resolve_alias(alias)
         cloud = [c for c in candidates if not c.startswith(("ollama:", "local:"))]
         ollama = [c for c in candidates if c.startswith("ollama:")]
-        if self.groq_key and cloud and not self.circuit_breaker.prefer_local(alias):
+        if not self.local_only and self.groq_key and cloud and not self.circuit_breaker.prefer_local(alias):
             return f"groq/{cloud[0]}"
         if ollama:
             return f"ollama/{ollama[0][len('ollama:'):]}"
-        if cloud:
+        if cloud and not self.local_only:
             return f"groq/{cloud[0]}"
         return f"ollama/{resolve_ollama_model(alias)}"
 

@@ -120,16 +120,18 @@ def get_provider_client() -> model_registry.ProviderClient:
     return client
 
 
+def _has_valid_openai_key() -> bool:
+    key = (config.OPENAI_API_KEY or "").strip()
+    return bool(key) and not key.startswith("sk-...")
+
+
 def _use_model_registry() -> bool:
-    """Use `models.yaml` aliases unless explicitly overridden to Gemini/OpenAI."""
+    """Use `models.yaml` aliases unless explicitly overridden to Gemini or OpenAI."""
     if config.LLM_PROVIDER == "gemini" and config.GEMINI_API_KEY:
         return False
-    if (
-        config.LLM_PROVIDER == "openai"
-        and config.OPENAI_API_KEY
-        and not config.OPENAI_API_KEY.startswith("sk-...")
-        and not config.GROQ_API_KEY
-    ):
+    if config.LLM_PROVIDER == "openai" and (_has_valid_openai_key() or os.getenv("OPENAI_BASE_URL")):
+        return False
+    if config.LLM_PROVIDER == "auto" and not config.GROQ_API_KEY and _has_valid_openai_key():
         return False
     return True
 
@@ -139,11 +141,17 @@ def _primary_client():
     if config.LLM_PROVIDER == "gemini":
         return OpenAI(api_key=config.GEMINI_API_KEY,
                       base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
+    if config.LLM_PROVIDER == "ollama":
+        return OpenAI(api_key="ollama",
+                      base_url=f"{model_registry.normalize_ollama_url()}/v1")
+    if config.LLM_PROVIDER == "openai" and (_has_valid_openai_key() or os.getenv("OPENAI_BASE_URL")):
+        return OpenAI(api_key=config.OPENAI_API_KEY or "ollama",
+                      base_url=os.getenv("OPENAI_BASE_URL") or None)
     if config.LLM_PROVIDER == "groq" or (config.GROQ_API_KEY and config.LLM_PROVIDER == "auto"):
         return OpenAI(api_key=config.GROQ_API_KEY,
                       base_url=model_registry.GROQ_BASE_URL)
     base_url = os.getenv("OPENAI_BASE_URL") or (
-        None if config.OPENAI_API_KEY else f"{model_registry.normalize_ollama_url()}/v1"
+        None if _has_valid_openai_key() else f"{model_registry.normalize_ollama_url()}/v1"
     )
     return OpenAI(api_key=config.OPENAI_API_KEY or "ollama", base_url=base_url)
 
@@ -153,7 +161,10 @@ def active_backend_label() -> str:
     if config.LLM_PROVIDER == "gemini":
         return f"gemini/{config.LLM_MODEL}"
     if not _use_model_registry():
-        return f"{config.LLM_PROVIDER}/{config.LLM_MODEL}"
+        provider = "openai" if config.LLM_PROVIDER == "auto" else config.LLM_PROVIDER
+        return f"{provider}/{config.LLM_MODEL}"
+    if config.LLM_PROVIDER == "ollama":
+        return get_provider_client().active_backend_label("fast")
     base_url = os.getenv("OPENAI_BASE_URL", "")
     if "11434" in base_url and not config.GROQ_API_KEY:
         return f"ollama/{model_registry.resolve_ollama_model('fast')}"
@@ -240,6 +251,7 @@ def _chat(client, model, messages, tools=None, *, alias=None, cancel_token=None)
         ollama_model = model_registry.resolve_ollama_model("fast")
         if not ollama_model:
             raise primary_err
+        local = None
         try:
             from openai import OpenAI
             local = OpenAI(
@@ -259,6 +271,13 @@ def _chat(client, model, messages, tools=None, *, alias=None, cancel_token=None)
             return resp.choices[0].message, f"ollama({ollama_model})", _usage(resp)
         except Exception:
             raise primary_err
+        finally:
+            close_fn = getattr(local, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
 
 def _usage(resp) -> dict:

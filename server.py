@@ -160,9 +160,9 @@ def health():
         wal = memory._db().execute("PRAGMA journal_mode").fetchone()[0]
     except Exception:
         pass
-    ollama_models = sorted(model_registry._fetch_ollama_models(config.OLLAMA_URL))
-    ollama_ok = bool(ollama_models)
-    reg_status = model_registry.status_snapshot()
+    reg_status = model_registry.status_snapshot(refresh_ollama_live=True)
+    ollama_models = reg_status["ollama_models"]
+    ollama_ok = reg_status["ollama_online"]
     backend_label = agent_brain.active_backend_label()
     active_model = backend_label.split("/", 1)[1] if "/" in backend_label else config.LLM_MODEL
     return {

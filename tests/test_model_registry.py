@@ -1,5 +1,6 @@
 """Tests for config-driven model registry, live discovery, token bucket, and 429 circuit breaker."""
 
+import http.client
 import json
 from pathlib import Path
 import threading
@@ -464,3 +465,143 @@ def test_agent_brain_chat_alias_kwarg_probe_and_voice_notice(monkeypatch):
         assert spoken == ["Switching to local mode"]
     finally:
         agent_brain.clear_speak_hook("voice")
+
+
+def test_llm_provider_overrides_openai_auto_and_ollama(monkeypatch):
+    # 1. Explicit LLM_PROVIDER="openai" with valid key must bypass model_registry even if GROQ_API_KEY is set
+    monkeypatch.setattr(config, "LLM_PROVIDER", "openai")
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "sk-real-test-key-123456")
+    monkeypatch.setattr(config, "GROQ_API_KEY", "gsk_also_present")
+    monkeypatch.setattr(config, "LLM_MODEL", "gpt-4o")
+    assert agent_brain._use_model_registry() is False
+    assert agent_brain.active_backend_label() == "openai/gpt-4o"
+    assert "groq.com" not in str(agent_brain._primary_client().base_url or "")
+
+    # 2. LLM_PROVIDER="auto" with only valid OPENAI_API_KEY (no GROQ_API_KEY) must use OpenAI
+    monkeypatch.setattr(config, "LLM_PROVIDER", "auto")
+    monkeypatch.setattr(config, "GROQ_API_KEY", "")
+    assert agent_brain._use_model_registry() is False
+    assert agent_brain.active_backend_label() == "openai/gpt-4o"
+    assert "groq.com" not in str(agent_brain._primary_client().base_url or "")
+
+    # 3. LLM_PROVIDER="ollama" must skip Groq cloud completely even when GROQ_API_KEY is set
+    monkeypatch.setattr(model_registry, "_fetch_groq_models", lambda k: {"openai/gpt-oss-20b"})
+    monkeypatch.setattr(model_registry, "_fetch_ollama_models", lambda u: {"llama3.2:3b"})
+    model_registry.refresh_models("gsk_also_present", "http://localhost:11434")
+
+    monkeypatch.setattr(config, "LLM_PROVIDER", "ollama")
+    monkeypatch.setattr(config, "GROQ_API_KEY", "gsk_also_present")
+    seen_urls = []
+
+    def fake_factory(api_key, base_url, timeout):
+        class _Comp:
+            @staticmethod
+            def create(**kwargs):
+                seen_urls.append((base_url, kwargs))
+                return _fake_resp("ollama-only ok")
+
+        return type("C", (), {"base_url": base_url, "chat": type("Chat", (), {"completions": _Comp})()})()
+
+    pc = model_registry.ProviderClient(client_factory=fake_factory)
+    monkeypatch.setattr(model_registry, "_default_client", pc)
+
+    assert agent_brain.active_backend_label() == "ollama/llama3.2:3b"
+    assert "11434" in str(agent_brain._primary_client().base_url or "")
+    res = agent_brain.run_agent("open notepad", channel="api")
+    assert res["summary"] == "ollama-only ok"
+    assert res["backend"] == "ollama/llama3.2:3b"
+    assert seen_urls and all("groq.com" not in url and "11434" in url for url, _ in seen_urls)
+    assert seen_urls[0][1]["extra_body"] == {"options": {"num_ctx": 4096}}
+
+
+def test_provider_client_pools_clients_and_closes(monkeypatch):
+    monkeypatch.setattr(model_registry, "_fetch_groq_models", lambda k: {"openai/gpt-oss-20b", "openai/gpt-oss-120b"})
+    monkeypatch.setattr(model_registry, "_fetch_ollama_models", lambda u: {"llama3.2:3b"})
+    model_registry.refresh_models("gsk_test", "http://localhost:11434")
+
+    created = []
+    closed = []
+
+    def tracking_factory(api_key, base_url, timeout):
+        idx = len(created) + 1
+        created.append((api_key, base_url, timeout))
+
+        class _Comp:
+            @staticmethod
+            def create(**kwargs):
+                return _fake_resp(f"resp-{idx}")
+
+        class _Pooled:
+            def __init__(self):
+                self.base_url = base_url
+                self.chat = type("Chat", (), {"completions": _Comp})()
+
+            def close(self):
+                closed.append(idx)
+
+        return _Pooled()
+
+    pc = model_registry.ProviderClient(
+        groq_key="gsk_test",
+        ollama_url="http://localhost:11434",
+        client_factory=tracking_factory,
+    )
+
+    # Repeated calls with same alias reuse the same pooled client
+    pc.complete("fast", [{"role": "user", "content": "one"}], tools=[])
+    pc.complete("fast", [{"role": "user", "content": "two"}], tools=[])
+    assert len(created) == 1
+
+    # Different timeout ("reasoning" 20s vs "fast" 8s) creates a distinct pooled entry
+    pc.complete("reasoning", [{"role": "user", "content": "three"}], tools=[])
+    assert len(created) == 2
+
+    # close() closes all pooled clients and clears cache
+    pc.close()
+    assert closed == [1, 2]
+    pc.complete("fast", [{"role": "user", "content": "four"}], tools=[])
+    assert len(created) == 3
+
+
+def test_discovery_handles_http_exception_and_health_stays_consistent(monkeypatch):
+    def raise_bad_status(*args, **kwargs):
+        raise http.client.BadStatusLine("corrupt status line")
+
+    monkeypatch.setattr(model_registry.urllib.request, "urlopen", raise_bad_status)
+    assert model_registry._fetch_groq_models("gsk_test") == set()
+    assert model_registry._fetch_ollama_models("http://localhost:11434") == set()
+
+    def raise_incomplete(*args, **kwargs):
+        raise http.client.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(model_registry.urllib.request, "urlopen", raise_incomplete)
+    assert model_registry._fetch_groq_models("gsk_test") == set()
+    assert model_registry._fetch_ollama_models("http://localhost:11434") == set()
+
+    # /health without prior runner.init_models() stays consistent between top-level and model_registry
+    ollama_state = {"models": {"llama3.2:3b"}}
+    monkeypatch.setattr(model_registry, "_fetch_groq_models", lambda k: {"openai/gpt-oss-20b"})
+    monkeypatch.setattr(model_registry, "_fetch_ollama_models", lambda u: set(ollama_state["models"]))
+
+    h_unrefreshed = server.health()
+    assert h_unrefreshed["ollama_online"] is True
+    assert h_unrefreshed["model_registry"]["ollama_online"] is True
+    assert h_unrefreshed["ollama_models"] == ["llama3.2:3b"]
+    assert h_unrefreshed["model_registry"]["ollama_models"] == ["llama3.2:3b"]
+
+    # After refresh_models(), if Ollama goes offline, /health updates both top-level and model_registry consistently
+    model_registry.refresh_models("gsk_test", "http://localhost:11434")
+    ollama_state["models"] = set()
+    h_down = server.health()
+    assert h_down["ollama_online"] is False
+    assert h_down["model_registry"]["ollama_online"] is False
+    assert h_down["ollama_models"] == []
+    assert h_down["model_registry"]["ollama_models"] == []
+    assert "ollama:llama3.2:3b" not in h_down["models"]["fast"]
+
+    # If Ollama comes back online, /health restores live consistency
+    ollama_state["models"] = {"llama3.2:3b"}
+    h_up = server.health()
+    assert h_up["ollama_online"] is True
+    assert h_up["model_registry"]["ollama_online"] is True
+    assert "ollama:llama3.2:3b" in h_up["models"]["fast"]
