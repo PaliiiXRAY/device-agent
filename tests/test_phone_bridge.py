@@ -417,7 +417,7 @@ def test_adb_subprocess_command_construction_and_watchdog_timeout(monkeypatch):
     assert cmds[0] == ["adb", "devices", "-l"]  # global command omits -s
     res = bridge.enable_wifi_tcpip(5555)
     assert "5555" in res
-    assert cmds[1] == ["adb", "-s", "R58M12345", "tcpip", "5555"]  # scoped command includes -s
+    assert cmds[-1] == ["adb", "-s", "R58M12345", "tcpip", "5555"]  # scoped command includes -s
 
     # Reconnect watchdog timeout raises ADBError within < 10s
     bridge2 = mobile_controller.AdbBridge(host="192.168.1.99:5555")
@@ -459,3 +459,73 @@ def test_event_bus_disconnect_notifies_when_watchdog_fails(monkeypatch):
     assert len(notified) == 1
     assert notified[0][0] == "desktop_notify"
     assert "disconnected" in notified[0][1]["message"].lower()
+
+
+def test_stale_adb_host_falls_back_to_usb_in_tcpip_and_event_bus(monkeypatch):
+    monkeypatch.setattr(mobile_controller, "ADB_HOST", "192.168.1.50:5555")
+    bridge = mobile_controller.AdbBridge()
+    cmds = []
+
+    def fake_run(cmd, **kwargs):
+        cmds.append(cmd)
+        if "devices" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="List of devices attached\nR58M12345\tdevice usb:1-1 model:SM_S911B\n", stderr=""
+            )
+        if "tcpip" in cmd:
+            if "192.168.1.50:5555" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="error: device '192.168.1.50:5555' not found")
+            return subprocess.CompletedProcess(cmd, 0, stdout="restarting in TCP mode port: 5555", stderr="")
+        if "dumpsys" in cmd:
+            if "192.168.1.50:5555" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="error: device offline")
+            return subprocess.CompletedProcess(cmd, 0, stdout="  level: 74\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(mobile_controller.subprocess, "run", fake_run)
+    res = bridge.enable_wifi_tcpip(5555)
+    assert "R58M12345" in res
+    assert ["adb", "-s", "R58M12345", "tcpip", "5555"] in cmds
+
+    # Fresh bridge with stale ADB_HOST must also fall back to attached USB in event_bus.mobile_state()
+    bridge2 = mobile_controller.AdbBridge()
+    mobile_controller.set_bridge(bridge2)
+    st = event_bus.mobile_state()
+    assert st == {"adb_connected": True, "phone_battery": 74}
+
+
+def test_adb_bridge_serial_lock_protects_concurrent_access(monkeypatch):
+    bridge = mobile_controller.AdbBridge()
+    assert isinstance(bridge._lock, type(threading.RLock()))
+
+    def fake_adb(*args, timeout=15):
+        if args[0] == "devices":
+            return "List of devices attached\nR58M12345\tdevice usb:1-1\n"
+        if args[0] == "start-server":
+            return ""
+        if args[0] == "shell" and "battery" in args:
+            return "  level: 88\n"
+        return ""
+
+    monkeypatch.setattr(bridge, "_run_adb", fake_adb)
+    errors = []
+
+    def worker(idx: int):
+        try:
+            for _ in range(25):
+                if idx % 3 == 0:
+                    assert bridge.ensure_connected() == "R58M12345"
+                elif idx % 3 == 1:
+                    st = bridge.get_state(probe_usb=True)
+                    assert st["connected"] is True
+                else:
+                    assert bridge.reconnect_watchdog(max_wait_s=2.0, retry_delay_s=0.05) == "R58M12345"
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not errors, f"Concurrency errors: {errors}"

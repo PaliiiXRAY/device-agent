@@ -154,6 +154,7 @@ class AdbBridge:
 
     def __init__(self, host: str | None = None):
         self.host = host
+        self._lock = threading.RLock()
         self._serial: str | None = None
 
     def _configured_host(self) -> str:
@@ -162,8 +163,9 @@ class AdbBridge:
         return (ADB_HOST or "").strip()
 
     def _active_target(self) -> str:
-        if self._serial:
-            return self._serial
+        with self._lock:
+            if self._serial:
+                return self._serial
         return self._configured_host()
 
     def _run_adb(self, *args, timeout: int = 15) -> str:
@@ -188,6 +190,26 @@ class AdbBridge:
         raw = self._run_adb("devices", "-l", timeout=timeout)
         return _parse_devices_output(raw)
 
+    def _discover_ready_device(self, usb_only: bool = False,
+                               exclude_serial: str | None = None,
+                               timeout: int = 5) -> str | None:
+        devices = self.list_devices(timeout=timeout)
+        ready = [
+            d for d in devices
+            if d["state"] == "device" and d["serial"] != exclude_serial
+        ]
+        if usb_only:
+            ready = [d for d in ready if d["transport"] == "usb"]
+        if not ready:
+            return None
+        host = self._configured_host()
+        chosen = None
+        if host and not usb_only:
+            chosen = next((d for d in ready if d["serial"] == host), None)
+        if chosen is None:
+            chosen = next((d for d in ready if d["transport"] == "usb"), ready[0])
+        return chosen["serial"]
+
     def ensure_connected(self, timeout: int = 10) -> str:
         """Auto-discover any ready USB/Wi-Fi ADB device, else fall back to `adb connect <ADB_HOST>`."""
         devices = self.list_devices(timeout=timeout)
@@ -199,11 +221,13 @@ class AdbBridge:
                 chosen = next((d for d in ready if d["serial"] == host), None)
             if chosen is None:
                 chosen = next((d for d in ready if d["transport"] == "usb"), ready[0])
-            self._serial = chosen["serial"]
-            return self._serial
+            with self._lock:
+                self._serial = chosen["serial"]
+            return chosen["serial"]
 
         if not host:
-            self._serial = None
+            with self._lock:
+                self._serial = None
             if devices:
                 summary = ", ".join(f"{d['serial']} ({d['state']})" for d in devices)
                 raise ADBError(f"Android device attached but not ready: {summary}")
@@ -213,8 +237,15 @@ class AdbBridge:
         low = out.lower()
         if "connected" not in low or any(w in low for w in ("unable", "failed", "cannot", "disconnected")):
             raise ADBError(f"Could not connect to {host}: {out}")
-        self._serial = host
-        self._run_adb("get-state", timeout=timeout)
+        with self._lock:
+            self._serial = host
+        try:
+            self._run_adb("get-state", timeout=timeout)
+        except ADBError:
+            with self._lock:
+                if self._serial == host:
+                    self._serial = None
+            raise
         return host
 
     def enable_wifi_tcpip(self, port: int = 5555) -> str:
@@ -222,7 +253,13 @@ class AdbBridge:
         p = int(port)
         if not (1 <= p <= 65535):
             raise ValueError(f"Invalid TCP/IP port: {port}")
-        serial = self._active_target() or self.ensure_connected()
+        usb_serial = self._discover_ready_device(usb_only=True, timeout=10)
+        if usb_serial:
+            with self._lock:
+                self._serial = usb_serial
+            serial = usb_serial
+        else:
+            serial = self.ensure_connected(timeout=10)
         out = self._run_adb("tcpip", str(p), timeout=10)
         suffix = f": {out}" if out else ""
         return f"Enabled ADB Wi-Fi TCP/IP on port {p} ({serial}){suffix}"
@@ -249,7 +286,8 @@ class AdbBridge:
         delay = max(0.05, float(retry_delay_s))
         while time.monotonic() < deadline:
             tok = _check_cancel()
-            self._serial = None
+            with self._lock:
+                self._serial = None
             rem_timeout = max(1, int(min(5.0, max(1.0, deadline - time.monotonic()))))
             try:
                 return self.ensure_connected(timeout=rem_timeout)
@@ -441,28 +479,44 @@ class AdbBridge:
         target = self._active_target()
         if not target and probe_usb:
             try:
-                devices = self.list_devices(timeout=5)
-                ready = [d for d in devices if d["state"] == "device"]
-                if ready:
-                    chosen = next((d for d in ready if d["transport"] == "usb"), ready[0])
-                    self._serial = chosen["serial"]
-                    target = self._serial
+                discovered = self._discover_ready_device(timeout=5)
+                if discovered:
+                    with self._lock:
+                        self._serial = discovered
+                    target = discovered
             except ADBError:
                 pass
         if not target:
             return {"device": None, "connected": False, "configured": False}
-        try:
+
+        def _read_battery(dev: str) -> dict:
             battery = self._run_adb("shell", "dumpsys", "battery", timeout=10)
             level = next((l.split(":")[1].strip() for l in battery.splitlines() if "level" in l), "?")
             return {
-                "device": target,
+                "device": dev,
                 "connected": True,
                 "configured": True,
                 "battery_level": level,
             }
+
+        try:
+            return _read_battery(target)
         except ADBError as e:
-            if not self._configured_host():
-                self._serial = None
+            with self._lock:
+                if self._serial == target:
+                    self._serial = None
+            if probe_usb:
+                alt = None
+                try:
+                    alt = self._discover_ready_device(exclude_serial=target, timeout=5)
+                    if alt:
+                        with self._lock:
+                            self._serial = alt
+                        return _read_battery(alt)
+                except ADBError:
+                    with self._lock:
+                        if alt and self._serial == alt:
+                            self._serial = None
             return {
                 "device": target,
                 "connected": False,

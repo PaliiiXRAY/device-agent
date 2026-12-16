@@ -146,3 +146,21 @@ def test_active_playbooks_capped_and_inactive_never_injected(tmp_path, monkeypat
         tools_schema.TOOLS[:] = orig_tools
         tools_schema._REGISTRY.clear()
         tools_schema._REGISTRY.update(orig_reg)
+
+
+def test_mobile_communication_tools_not_evicted_on_underspecified_phone_query():
+    tools_schema.load_all_skills()
+    selected = tools_schema.select_tools_for_command("phone Mom")
+    names = {t["function"]["name"] for t in selected}
+    assert len(selected) <= 12
+    assert tools_schema.PINNED_CORE_TOOLS.issubset(names)
+    assert {"mobile_dial", "mobile_open_sms"}.issubset(names)
+
+    tap_sel = {t["function"]["name"] for t in tools_schema.select_tools_for_command("tap Send on my phone")}
+    assert "mobile_tap_by_text" in tap_sel
+
+    screen_sel = {t["function"]["name"] for t in tools_schema.select_tools_for_command("read phone screen text")}
+    assert "mobile_read_screen_text" in screen_sel
+
+    text_sel = {t["function"]["name"] for t in tools_schema.select_tools_for_command("text Mom")}
+    assert "mobile_open_sms" in text_sel

@@ -45,17 +45,21 @@ def mobile_state() -> dict:
         import inspect
         import mobile_controller
 
-        s = mobile_controller.get_state()
-        if not s.get("connected") and not s.get("configured"):
-            get_bridge = getattr(mobile_controller, "get_bridge", None)
-            bridge = get_bridge() if callable(get_bridge) else None
-            if bridge is not None and hasattr(bridge, "get_state"):
-                try:
-                    params = inspect.signature(bridge.get_state).parameters
-                except (TypeError, ValueError):
-                    params = {}
-                if "probe_usb" in params:
-                    s = bridge.get_state(probe_usb=True)
+        get_bridge = getattr(mobile_controller, "get_bridge", None)
+        bridge = get_bridge() if callable(get_bridge) else None
+        params = {}
+        if bridge is not None and hasattr(bridge, "get_state"):
+            try:
+                params = inspect.signature(bridge.get_state).parameters
+            except (TypeError, ValueError):
+                params = {}
+
+        if getattr(mobile_controller.get_state, "__module__", None) == "mobile_controller" and "probe_usb" in params:
+            s = bridge.get_state(probe_usb=True)
+        else:
+            s = mobile_controller.get_state()
+            if not s.get("connected") and "probe_usb" in params:
+                s = bridge.get_state(probe_usb=True)
         connected = bool(s.get("connected"))
         battery = None
         if connected:

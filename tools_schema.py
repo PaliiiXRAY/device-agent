@@ -13,17 +13,21 @@ import semantic
 import skills as skills_pkg
 
 TOOLS: list[dict] = [
-    {"name": "mobile_wake_and_unlock", "description": "Wake the Android phone and unlock it (optionally with a PIN).",
-     "params": {"pin": {"type": "string"}}},
+    {"name": "mobile_dial",
+     "description": "Open the phone dialer pre-filled with a number or contact name (never auto-places the call).",
+     "params": {"number_or_contact": {"type": "string", "required": True}}},
+    {"name": "mobile_open_sms",
+     "description": "Open the phone SMS composer pre-filled with a recipient (phone or contact name) and optional message text (never auto-sends).",
+     "params": {"number_or_contact": {"type": "string", "required": True},
+                "text": {"type": "string"}}},
+    {"name": "mobile_read_notifications", "description": "Dump recent Android notifications as text.",
+     "params": {}},
     {"name": "mobile_open_app", "description": "Launch an app on the phone by package name (e.g. com.whatsapp).",
      "params": {"package_name": {"type": "string"}}},
-    {"name": "mobile_tap", "description": "Tap the phone screen at (x, y) coordinates.",
-     "params": {"x": {"type": "integer"}, "y": {"type": "integer"}}},
-    {"name": "mobile_type_text", "description": "Type text into the focused field on the phone.",
-     "params": {"text": {"type": "string"}}},
-    {"name": "mobile_press_key", "description": "Send an Android keyevent: 4=back, 3=home, 26=power, 66=enter.",
-     "params": {"keycode": {"type": "string"}}},
-    {"name": "mobile_screenshot", "description": "Screenshot the phone screen; returns a local PNG path.",
+    {"name": "mobile_wake_and_unlock", "description": "Wake the Android phone and unlock it (optionally with a PIN).",
+     "params": {"pin": {"type": "string"}}},
+    {"name": "mobile_list_devices",
+     "description": "List Android devices attached via USB or Wi-Fi ADB (`adb devices -l`).",
      "params": {}},
     {"name": "mobile_tap_by_text", "description": "Tap a phone UI element by its visible text "
      "(uses the Android UI hierarchy — no coordinates needed).",
@@ -33,20 +37,16 @@ TOOLS: list[dict] = [
      "params": {"resource_id": {"type": "string"}}},
     {"name": "mobile_read_screen_text", "description": "Read all visible text on the phone screen "
      "from the UI hierarchy.", "params": {}},
-    {"name": "mobile_read_notifications", "description": "Dump recent Android notifications as text.",
+    {"name": "mobile_screenshot", "description": "Screenshot the phone screen; returns a local PNG path.",
      "params": {}},
+    {"name": "mobile_tap", "description": "Tap the phone screen at (x, y) coordinates.",
+     "params": {"x": {"type": "integer"}, "y": {"type": "integer"}}},
+    {"name": "mobile_type_text", "description": "Type text into the focused field on the phone.",
+     "params": {"text": {"type": "string"}}},
+    {"name": "mobile_press_key", "description": "Send an Android keyevent: 4=back, 3=home, 26=power, 66=enter.",
+     "params": {"keycode": {"type": "string"}}},
     {"name": "mobile_shell", "description": "Run an arbitrary `adb shell` command on the phone. Use sparingly.",
      "params": {"shell_cmd": {"type": "string"}}},
-    {"name": "mobile_dial",
-     "description": "Open the phone dialer pre-filled with a number or contact name (never auto-places the call).",
-     "params": {"number_or_contact": {"type": "string", "required": True}}},
-    {"name": "mobile_open_sms",
-     "description": "Open the phone SMS composer pre-filled with a recipient (phone or contact name) and optional message text (never auto-sends).",
-     "params": {"number_or_contact": {"type": "string", "required": True},
-                "text": {"type": "string"}}},
-    {"name": "mobile_list_devices",
-     "description": "List Android devices attached via USB or Wi-Fi ADB (`adb devices -l`).",
-     "params": {}},
 
     {"name": "desktop_run_command", "description": "Run a terminal/PowerShell command on the desktop. Use sparingly.",
      "params": {"cmd": {"type": "string"}}},
@@ -425,13 +425,10 @@ CORE_TOOLS = {
 
 DOMAIN_GROUPS: list[tuple[tuple[str, ...], set[str]]] = [
     (
-        ("phone", "mobile", "android", "adb", "whatsapp", "notification",
-         "battery", "unlock", "tap", "call", "dial", "sms", "message"),
-        {"mobile_wake_and_unlock", "mobile_open_app", "mobile_tap",
-         "mobile_type_text", "mobile_press_key", "mobile_screenshot",
-         "mobile_tap_by_text", "mobile_tap_by_id", "mobile_read_screen_text",
-         "mobile_read_notifications", "mobile_shell", "mobile_triage_notifications",
-         "mobile_dial", "mobile_open_sms", "mobile_list_devices"},
+        ("call", "dial", "sms", "text msg", "text message", "send a text",
+         "send text", "message", "phone", "mobile", "android", "notification"),
+        {"mobile_dial", "mobile_open_sms", "mobile_read_notifications",
+         "mobile_triage_notifications", "mobile_open_app"},
     ),
     (
         ("dsa", "algorithm", "leetcode", "viva", "revision", "spaced",
@@ -444,6 +441,19 @@ DOMAIN_GROUPS: list[tuple[tuple[str, ...], set[str]]] = [
          "dsa_log_attempt", "dsa_profile", "dsa_roadmap", "dsa_due_reviews",
          "dsa_add_mistake", "dsa_mistakes", "dsa_viva_grade",
          "dsa_recommend_next", "dsa_set_goal", "dsa_viva_dossier"},
+    ),
+    (
+        ("unlock", "wake", "battery", "adb", "android device", "list device",
+         "list adb"),
+        {"mobile_wake_and_unlock", "mobile_list_devices", "mobile_shell"},
+    ),
+    (
+        ("tap", "keyevent", "resource-id", "resource id", "phone screen",
+         "android screen", "phone screenshot", "mobile screenshot",
+         "phone ui", "type on phone", "press key"),
+        {"mobile_tap", "mobile_type_text", "mobile_press_key",
+         "mobile_screenshot", "mobile_tap_by_text", "mobile_tap_by_id",
+         "mobile_read_screen_text"},
     ),
     (
         ("git", "commit", "branch", "diff", "repo", "project", "test",
@@ -572,10 +582,13 @@ def select_tools_for_command(command: str, max_tools: int = 12) -> list[dict]:
     if limit == 0:
         return []
     low = (command or "").lower()
+    low_words = set(re.findall(r"[a-z0-9]+", low))
     domain_selected: set[str] = set()
     for keywords, group_tools in DOMAIN_GROUPS:
         if any(kw in low for kw in keywords):
             domain_selected.update(group_tools)
+    if "text" in low_words and not ({"file", "files", "clipboard", "ocr", "desktop", "notepad", "type"} & low_words):
+        domain_selected.update({"mobile_open_sms", "mobile_dial"})
     for manifest in skills_pkg.get_manifests().values():
         triggers = manifest.get("triggers") or ()
         if any(trig in low for trig in triggers):
