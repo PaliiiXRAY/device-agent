@@ -56,16 +56,18 @@ def _send_media_key(vk_code: int, pyautogui_key: str) -> None:
 
 
 def _run_powershell(script: str) -> str:
+    full_script = script if "$ErrorActionPreference" in script else f"$ErrorActionPreference = 'Stop'; {script}"
     proc = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", script],
+        ["powershell", "-NoProfile", "-Command", full_script],
         capture_output=True,
         text=True,
         timeout=10,
     )
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(err or f"PowerShell exited with code {proc.returncode}")
-    return (proc.stdout or "").strip()
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode != 0 or (not stdout and stderr):
+        raise RuntimeError(stderr or stdout or f"PowerShell exited with code {proc.returncode}")
+    return stdout
 
 
 def _media_control(action: str) -> str:
@@ -106,8 +108,11 @@ def _system_brightness(level: int | None = None) -> str:
 
         pct = max(0, min(100, int(level)))
         _run_powershell(
-            f"(Get-WmiObject -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods "
-            f"| Select-Object -First 1).WmiSetBrightness(1, {pct})"
+            f"$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods "
+            f"| Select-Object -First 1; "
+            f"if (-not $m) {{ throw 'No WMI monitor brightness interface' }}; "
+            f"Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness "
+            f"-Arguments @{{ Timeout = 1; Brightness = {pct} }} | Out-Null"
         )
         return f"Display brightness set to {pct}%."
     except cancellation.CancelledError:

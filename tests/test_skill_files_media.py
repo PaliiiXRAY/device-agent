@@ -258,11 +258,43 @@ def test_media_control_brightness_and_lock_screen(monkeypatch):
     assert "65%" in media._system_brightness()
     res_set = media._system_brightness(140)  # clamped to 100
     assert "100%" in res_set
-    assert "WmiSetBrightness(1, 100)" in ps_calls[-1]
+    assert "WmiSetBrightness" in ps_calls[-1] and "Brightness = 100" in ps_calls[-1]
 
     res_lock = media._system_lock_screen()
     assert "locked" in res_lock.lower()
     assert ("LOCK", 1) in sent_vks
+
+
+def test_system_brightness_unavailable_returns_error(monkeypatch):
+    monkeypatch.setattr(media.platform, "system", lambda: "Windows")
+    recorded_cmds = []
+
+    def fake_ps_stderr_rc0(cmd, **kwargs):
+        recorded_cmds.append(cmd)
+        return types.SimpleNamespace(
+            returncode=0,
+            stdout="",
+            stderr="You cannot call a method on a null-valued expression.",
+        )
+
+    monkeypatch.setattr(media.subprocess, "run", fake_ps_stderr_rc0)
+    res_stderr = media._system_brightness(50)
+    assert "set to 50%" not in res_stderr.lower()
+    assert "unavailable" in res_stderr.lower()
+    assert "$ErrorActionPreference = 'Stop'" in recorded_cmds[-1][3]
+    assert "if (-not $m)" in recorded_cmds[-1][3]
+
+    def fake_ps_rc1(cmd, **kwargs):
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="No WMI monitor brightness interface",
+        )
+
+    monkeypatch.setattr(media.subprocess, "run", fake_ps_rc1)
+    res_rc1 = media._system_brightness(50)
+    assert "set to 50%" not in res_rc1.lower()
+    assert "unavailable" in res_rc1.lower()
 
 
 def test_skills_registration_playbook_and_tool_router():
