@@ -2,6 +2,7 @@
 `execute_tool` enforces the permission system (see permissions.py)."""
 
 import json
+import re
 
 import desktop_controller as desktop
 import memory
@@ -390,6 +391,15 @@ def load_all_skills() -> list[str]:
     return skills_pkg.load_skills()
 
 
+PINNED_CORE_TOOLS = {
+    "memory_add_reminder",
+    "memory_add_task",
+    "memory_list_tasks",
+    "memory_recall",
+    "desktop_open_app",
+    "desktop_volume",
+}
+
 CORE_TOOLS = {
     "desktop_open_app", "desktop_stats", "desktop_notify", "desktop_volume",
     "memory_add_task", "memory_list_tasks", "memory_complete_task",
@@ -468,14 +478,61 @@ DOMAIN_GROUPS: list[tuple[tuple[str, ...], set[str]]] = [
 ]
 
 
-def select_tools_for_command(command: str, max_tools: int = 24) -> list[dict]:
-    """Return a scoped OpenAI tool schema list for `command` so small local
-    models aren't flooded with all 95 tools on every single turn."""
+_ROUTER_STOPWORDS = {
+    "a", "an", "and", "are", "at", "be", "by", "can", "do", "for",
+    "from", "how", "i", "in", "is", "it", "me", "my", "of", "on",
+    "or", "please", "the", "this", "to", "what", "with", "you",
+}
+
+
+def _query_tokens(command: str) -> list[str]:
+    """Extract normalized search tokens from a natural-language command."""
+    raw = re.findall(r"[a-z0-9]+", (command or "").lower())
+    return [tok for tok in raw if tok not in _ROUTER_STOPWORDS and len(tok) >= 2]
+
+
+def _token_hits(q: str, target_tokens: set[str]) -> bool:
+    if q in target_tokens:
+        return True
+    if len(q) >= 4:
+        return any(
+            p.startswith(q) or (len(p) >= 4 and q.startswith(p))
+            for p in target_tokens
+        )
+    return False
+
+
+def _score_tool_relevance(tool: dict, q_tokens: list[str]) -> int:
+    """Score how closely a tool's name and description match query tokens."""
+    if not q_tokens:
+        return 0
+    name_tokens = set(re.findall(r"[a-z0-9]+", tool["name"].lower()))
+    desc_tokens = set(re.findall(r"[a-z0-9]+", (tool.get("description") or "").lower()))
+    score = 0
+    for q in q_tokens:
+        if _token_hits(q, name_tokens):
+            score += 5
+        if _token_hits(q, desc_tokens):
+            score += 2
+    return score
+
+
+def select_tools_for_command(command: str, max_tools: int = 12) -> list[dict]:
+    """Return a scoped OpenAI tool schema list for `command` (<= max_tools)
+    with PINNED_CORE_TOOLS emitted first so small local models stay within
+    budget without ever evicting critical core tools."""
+    limit = max(0, int(max_tools))
+    if limit == 0:
+        return []
     low = (command or "").lower()
     domain_selected: set[str] = set()
     for keywords, group_tools in DOMAIN_GROUPS:
         if any(kw in low for kw in keywords):
             domain_selected.update(group_tools)
+    for manifest in skills_pkg.get_manifests().values():
+        triggers = manifest.get("triggers") or ()
+        if any(trig in low for trig in triggers):
+            domain_selected.update(manifest.get("tools") or ())
     # If an active DSA session is in progress, keep DSA tools reachable
     try:
         import dsa_session
@@ -483,16 +540,32 @@ def select_tools_for_command(command: str, max_tools: int = 24) -> list[dict]:
             domain_selected.update(DOMAIN_GROUPS[1][1])
     except Exception:
         pass
-    # Put intent-matched domain tools FIRST, then core tools, so max_tools
-    # never truncates the exact domain tools requested.
+
+    q_tokens = _query_tokens(command)
+    indexed = list(enumerate(TOOLS))
     seen: set[str] = set()
     ordered: list[dict] = []
+
+    # Tier 1: PINNED_CORE_TOOLS first (never evicted)
+    for _, t in indexed:
+        if t["name"] in PINNED_CORE_TOOLS and t["name"] not in seen:
+            seen.add(t["name"])
+            ordered.append(t)
+
+    # Tier 2 & 3: domain-matched tools, then remaining CORE_TOOLS, relevance-ranked
     for bucket in (domain_selected, CORE_TOOLS):
-        for t in TOOLS:
-            if t["name"] in bucket and t["name"] not in seen:
-                seen.add(t["name"])
-                ordered.append(t)
-    return to_openai_schema(ordered[:max_tools])
+        candidates = [
+            (idx, t) for idx, t in indexed
+            if t["name"] in bucket and t["name"] not in seen
+        ]
+        candidates.sort(
+            key=lambda pair: (-_score_tool_relevance(pair[1], q_tokens), pair[0])
+        )
+        for _, t in candidates:
+            seen.add(t["name"])
+            ordered.append(t)
+
+    return to_openai_schema(ordered[:limit])
 
 
 def to_openai_schema(tools_list: list[dict] | None = None) -> list:

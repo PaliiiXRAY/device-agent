@@ -19,6 +19,7 @@ import memory
 import model_registry
 import modes
 import semantic
+import skills
 import tools_schema
 
 SYSTEM_PROMPT = """You are {name}, a helpful personal assistant controlling two devices:
@@ -288,6 +289,18 @@ def _usage(resp) -> dict:
             "completion_tokens": getattr(u, "completion_tokens", 0) or 0}
 
 
+def _active_playbook_text(scoped_tools: list[dict]) -> str:
+    """Resolve concise markdown playbooks only for skills present in `scoped_tools`."""
+    tool_names = {
+        t["function"]["name"]
+        for t in (scoped_tools or ())
+        if isinstance(t, dict)
+        and isinstance(t.get("function"), dict)
+        and t["function"].get("name")
+    }
+    return skills.active_playbooks_for_tools(tool_names)
+
+
 def tool_selection_probe(user_command: str) -> dict:
     """Benchmark probe: one LLM call with scoped tool schema and NO execution.
     Returns which tools the model would call first, cost and latency — the
@@ -304,6 +317,10 @@ def tool_selection_probe(user_command: str) -> dict:
     t0 = time.perf_counter()
     try:
         scoped = tools_schema.select_tools_for_command(user_command)
+        playbook_ctx = _active_playbook_text(scoped)
+        if playbook_ctx:
+            messages.insert(1, {"role": "system",
+                                "content": f"Active skill playbooks:\n{playbook_ctx}"})
         msg, backend, usage = _chat(client, target, messages, tools=scoped)
         latency_ms = int((time.perf_counter() - t0) * 1000)
         calls = []
@@ -491,6 +508,7 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
     try:
         tools_schema.load_all_skills()
         scoped_tools = tools_schema.select_tools_for_command(user_command)
+        playbook_ctx = _active_playbook_text(scoped_tools)
         use_reg = _use_model_registry()
         client = get_provider_client() if use_reg else _primary_client()
         _speak_hud({"asked": user_command})
@@ -534,6 +552,9 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
             messages.append({"role": "system", "content": ctx_block})
         if context:
             messages.append({"role": "system", "content": f"Context: {context}"})
+        if playbook_ctx:
+            messages.append({"role": "system",
+                             "content": f"Active skill playbooks:\n{playbook_ctx}"})
         if plan_text:
             messages.append({"role": "system", "content": f"Your plan:\n{plan_text}"})
         for h in history:

@@ -88,7 +88,7 @@ def test_tool_scoping_keeps_dsa_and_mobile_on_demand():
     assert len(tools_schema.TOOLS) == count_before  # no duplicates
 
     casual = tools_schema.select_tools_for_command("open notepad")
-    assert len(casual) <= 24
+    assert len(casual) <= 12
     casual_names = {t["function"]["name"] for t in casual}
     assert "desktop_open_app" in casual_names
     assert "dsa_session" not in casual_names
