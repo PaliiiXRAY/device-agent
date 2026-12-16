@@ -108,29 +108,49 @@ def describe(tool: str, args: dict) -> str:
 
 
 def request_approval(tool: str, args: dict, channel: str,
-                     timeout: int = _APPROVAL_TIMEOUT) -> tuple[bool, str]:
+                     timeout: int = _APPROVAL_TIMEOUT,
+                     cancel_token=None) -> tuple[bool, str]:
     """Create an approval request and wait for a human decision. Returns
-    (allowed, message). Denies immediately if nobody answers in time."""
+    (allowed, message). Denies immediately if nobody answers in time or cancelled."""
     if channel in ("scheduler",) and risk_of(tool) == "high" and not config.ALLOW_DANGEROUS:
         return False, "Scheduler cannot run HIGH-risk tools autonomously (safety gate)."
+    if cancel_token is not None and cancel_token.is_cancelled:
+        return False, "Cancelled by user."
     aid = memory.add_approval(tool, args, risk_of(tool), channel)
     desc = describe(tool, args)
-    # surface the request through every available channel
+    # surface the request through every available channel (non-blocking so stop stays <250ms)
     from tools_schema import _REGISTRY
-    _REGISTRY["desktop_notify"]("Approval needed",
-                                f"{config.ASSISTANT_NAME.capitalize()} asks: {desc}")
+    notify_fn = _REGISTRY.get("desktop_notify")
+    if notify_fn is not None:
+        def _notify():
+            if cancel_token is not None and cancel_token.is_cancelled:
+                return
+            try:
+                notify_fn("Approval needed",
+                          f"{config.ASSISTANT_NAME.capitalize()} asks: {desc}")
+            except Exception:
+                pass
+        threading.Thread(target=_notify, daemon=True, name="approval-notify").start()
     import agent_brain
     agent_brain._speak(channel, f"Approval needed for {desc}. "
                                 f"Approve it on the dashboard or by Telegram.")
 
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            memory.resolve_approval(aid, "denied")
+            return False, "Cancelled by user."
         a = memory.get_approval(aid)
         if a["status"] == "approved":
             return True, f"Approved by user (request #{aid})."
         if a["status"] in ("denied", "timeout"):
             return False, f"{a['status'].capitalize()} (request #{aid})."
-        time.sleep(1)
+        if cancel_token is not None:
+            if cancel_token.wait(0.05):
+                memory.resolve_approval(aid, "denied")
+                return False, "Cancelled by user."
+        else:
+            time.sleep(0.2)
     memory.resolve_approval(aid, "timeout")
     return False, "Approval timed out — request denied."
 

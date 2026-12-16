@@ -244,6 +244,15 @@ def _strip_think(text: str) -> str:
 def _fast_path(user_command: str) -> str | None:
     """Handle instant deterministic intents in 0 tokens / 0 LLM latency."""
     low = " ".join((user_command or "").lower().strip(" .!?").split())
+    if low in ("stop", "cancel", "shut up", "stop it", "cancel that"):
+        import cancellation
+        cancelled = cancellation.cancel_active("user_stop")
+        try:
+            import voice_service
+            voice_service.stop_speaking()
+        except Exception:
+            pass
+        return "Stopped." if cancelled else "Nothing is running right now."
     if low in ("approve", "yes approve", "allow", "confirm"):
         import permissions
         ok, msg = permissions.resolve_latest_pending("approved")
@@ -358,67 +367,76 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                 "metrics": {"steps": 0, "retries": 0, "latency_ms": 0,
                             "tokens": {"prompt_tokens": 0, "completion_tokens": 0}}}
 
-    tools_schema.load_all_skills()
-    scoped_tools = tools_schema.select_tools_for_command(user_command)
-    client = _primary_client()
-    _speak_hud({"asked": user_command})
-
-    # --- planning phase (skipped for voice & short commands to cut latency) ---
-    should_plan = (channel != "voice" and len(user_command.split()) > 10)
-    plan_text = ""
-    if should_plan:
-        try:
-            plan_text = _plan(client, _route_model(user_command, "plan"), user_command)
-        except Exception:
-            plan_text = ""
-    memory.log_activity("plan", f"[{channel}] {plan_text or '(planning skipped)'}")
-    agent_brain_event = {"status": "planning", "plan": plan_text}
-    _speak_hud(agent_brain_event)
-
-    # For voice, keep only last few turns to avoid ghost history loops
-    hist_limit = 4 if channel == "voice" else 12
-    history = memory.recent_messages(channel, limit=hist_limit)
-    recall_ctx = semantic.recall_context(user_command, k=3)
-    try:
-        import context_engine
-        ctx_block = context_engine.build_context(channel)
-    except Exception:
-        ctx_block = ""
-    messages = [{"role": "system", "content": SYSTEM_PROMPT.format(
-        name=config.ASSISTANT_NAME,
-        os_name=platform.system(),
-        adb=config.ADB_HOST or "(not configured)",
-        now=datetime.now().strftime("%Y-%m-%d %H:%M %A"),
-        verbosity=modes.verbosity(),
-    )}]
-    if recall_ctx:
-        messages.append({"role": "system",
-                         "content": f"Relevant memories:\n{recall_ctx}"})
-    if ctx_block:
-        messages.append({"role": "system", "content": ctx_block})
-    if context:
-        messages.append({"role": "system", "content": f"Context: {context}"})
-    if plan_text:
-        messages.append({"role": "system", "content": f"Your plan:\n{plan_text}"})
-    for h in history:
-        messages.append({"role": h["role"], "content": (h["content"] or "")[:500]})
-    messages.append({"role": "user", "content": user_command})
-
-    log = []
-    memory.log_message(channel, "user", user_command)
-    sess = memory.current_session()
-    sess_id = sess["id"] if sess else memory.start_session(user_command[:120])
-    memory.log_session_event(sess_id, f"Command [{channel}]: {user_command[:200]}")
-    backend = "primary"
-    fail_counts: dict[str, int] = {}
-    corrected_bad_json = False
+    import cancellation
     import time as _time
+
+    tok = cancellation.begin_run()
     _t0 = _time.perf_counter()
+    plan_text = ""
+    log = []
+    backend = "primary"
     tokens = {"prompt_tokens": 0, "completion_tokens": 0}
     retries = 0
 
     try:
+        tools_schema.load_all_skills()
+        scoped_tools = tools_schema.select_tools_for_command(user_command)
+        client = _primary_client()
+        _speak_hud({"asked": user_command})
+
+        # --- planning phase (skipped for voice & short commands to cut latency) ---
+        should_plan = (channel != "voice" and len(user_command.split()) > 10)
+        if should_plan:
+            try:
+                tok.throw_if_cancelled()
+                plan_text = _plan(client, _route_model(user_command, "plan"), user_command)
+            except cancellation.CancelledError:
+                raise
+            except Exception:
+                plan_text = ""
+        tok.throw_if_cancelled()
+        memory.log_activity("plan", f"[{channel}] {plan_text or '(planning skipped)'}")
+        agent_brain_event = {"status": "planning", "plan": plan_text}
+        _speak_hud(agent_brain_event)
+
+        # For voice, keep only last few turns to avoid ghost history loops
+        hist_limit = 4 if channel == "voice" else 12
+        history = memory.recent_messages(channel, limit=hist_limit)
+        recall_ctx = semantic.recall_context(user_command, k=3)
+        try:
+            import context_engine
+            ctx_block = context_engine.build_context(channel)
+        except Exception:
+            ctx_block = ""
+        messages = [{"role": "system", "content": SYSTEM_PROMPT.format(
+            name=config.ASSISTANT_NAME,
+            os_name=platform.system(),
+            adb=config.ADB_HOST or "(not configured)",
+            now=datetime.now().strftime("%Y-%m-%d %H:%M %A"),
+            verbosity=modes.verbosity(),
+        )}]
+        if recall_ctx:
+            messages.append({"role": "system",
+                             "content": f"Relevant memories:\n{recall_ctx}"})
+        if ctx_block:
+            messages.append({"role": "system", "content": ctx_block})
+        if context:
+            messages.append({"role": "system", "content": f"Context: {context}"})
+        if plan_text:
+            messages.append({"role": "system", "content": f"Your plan:\n{plan_text}"})
+        for h in history:
+            messages.append({"role": h["role"], "content": (h["content"] or "")[:500]})
+        messages.append({"role": "user", "content": user_command})
+
+        memory.log_message(channel, "user", user_command)
+        sess = memory.current_session()
+        sess_id = sess["id"] if sess else memory.start_session(user_command[:120])
+        memory.log_session_event(sess_id, f"Command [{channel}]: {user_command[:200]}")
+        fail_counts: dict[str, int] = {}
+        corrected_bad_json = False
+
         for _ in range(MAX_STEPS):
+            tok.throw_if_cancelled()
             if _time.perf_counter() - _t0 > max_seconds:
                 budget_msg = (f"I hit my {max_seconds}-second time budget on that and "
                               "stopped to avoid hanging. Here's where I got: "
@@ -431,8 +449,10 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                         "metrics": {"steps": len(log), "retries": retries,
                                     "latency_ms": int((_time.perf_counter() - _t0) * 1000),
                                     "tokens": tokens}}
+            tok.throw_if_cancelled()
             msg, backend, usage = _chat(client, _route_model(user_command, "execute"),
                                         messages, tools=scoped_tools)
+            tok.throw_if_cancelled()
             tokens["prompt_tokens"] += usage["prompt_tokens"]
             tokens["completion_tokens"] += usage["completion_tokens"]
             messages.append(_msg_to_dict(msg))
@@ -443,9 +463,11 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                 rescued = _rescue_pseudo_tool_call(msg.content)
                 if rescued and len(log) < MAX_STEPS - 1:
                     name, args = rescued
+                    tok.throw_if_cancelled()
                     print(f"[agent] rescued text tool-call: {name}", flush=True)
                     _speak_hud({"status": "tool", "tool": name, "args": args})
-                    result = tools_schema.execute_tool(name, args, channel)
+                    result = tools_schema.execute_tool(name, args, channel, cancel_token=tok)
+                    tok.throw_if_cancelled()
                     log.append({"tool": name, "args": args,
                                 "result": json.loads(result), "backend": backend,
                                 "rescued": True})
@@ -478,6 +500,7 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                                        f"{avail}. Or answer the user in plain text without JSON.",
                         })
                         continue
+                tok.throw_if_cancelled()
                 summary = _strip_think(msg.content) or "(done)"
                 ok_steps = [
                     {"tool": e["tool"], "args": e["args"]}
@@ -502,6 +525,7 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                             "tokens": tokens}}
 
             for call in msg.tool_calls:
+                tok.throw_if_cancelled()
                 raw_args = call.function.arguments
                 if isinstance(raw_args, dict):
                     args = raw_args
@@ -536,8 +560,12 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                         messages.append({"role": "tool", "tool_call_id": call.id,
                                          "content": json.dumps({"error": gate})})
                         continue
+                tok.throw_if_cancelled()
                 _speak_hud({"status": "tool", "tool": call.function.name, "args": args})
-                result = tools_schema.execute_tool(call.function.name, args, channel)
+                result = tools_schema.execute_tool(
+                    call.function.name, args, channel, cancel_token=tok
+                )
+                tok.throw_if_cancelled()
                 log.append({"tool": call.function.name, "args": args,
                             "result": json.loads(result), "backend": backend})
                 memory.log_activity("tool",
@@ -567,6 +595,22 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                     fail_counts[call.function.name] = 0
                 messages.append({"role": "tool", "tool_call_id": call.id,
                                  "content": result})
+
+        return {"summary": "Reached max tool-call steps without finishing.",
+                "plan": plan_text, "log": log, "backend": backend,
+                "metrics": {"steps": len(log), "retries": retries,
+                            "latency_ms": int((_time.perf_counter() - _t0) * 1000),
+                            "tokens": tokens}}
+    except cancellation.CancelledError:
+        summary = "Stopped."
+        memory.log_message(channel, "assistant", summary)
+        memory.log_activity("cancelled", f"[{channel}|{backend}] {user_command}")
+        _speak_hud({"status": "cancelled", "says": summary})
+        return {"summary": summary, "plan": plan_text, "log": log,
+                "backend": backend, "cancelled": True,
+                "metrics": {"steps": len(log), "retries": retries,
+                            "latency_ms": int((_time.perf_counter() - _t0) * 1000),
+                            "tokens": tokens}}
     except Exception as e:
         summary = f"Agent error (backend: {backend}): {type(e).__name__}: {e}"
         memory.log_message(channel, "assistant", summary)
@@ -575,12 +619,8 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                 "metrics": {"steps": len(log), "retries": retries,
                             "latency_ms": int((_time.perf_counter() - _t0) * 1000),
                             "tokens": tokens}}
-
-    return {"summary": "Reached max tool-call steps without finishing.",
-            "plan": plan_text, "log": log, "backend": backend,
-            "metrics": {"steps": len(log), "retries": retries,
-                        "latency_ms": int((_time.perf_counter() - _t0) * 1000),
-                        "tokens": tokens}}
+    finally:
+        cancellation.end_run(tok)
 
 
 def _speak_hud(event: dict):

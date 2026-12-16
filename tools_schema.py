@@ -511,8 +511,15 @@ def to_openai_schema(tools_list: list[dict] | None = None) -> list:
     } for t in items]
 
 
-def execute_tool(name: str, args: dict, channel: str = "api") -> str:
-    """Dispatch with safety + permission gates. Returns JSON string (never raises)."""
+def execute_tool(name: str, args: dict, channel: str = "api",
+                 cancel_token=None) -> str:
+    """Dispatch with safety + permission gates. Returns JSON string (never raises
+    except cancellation.CancelledError)."""
+    import cancellation
+    tok = cancel_token if cancel_token is not None else cancellation.current_token()
+    if tok is not None:
+        tok.throw_if_cancelled()
+
     fn = _REGISTRY.get(name)
     if fn is None:
         return json.dumps({"error": f"Unknown tool: {name}"})
@@ -527,10 +534,19 @@ def execute_tool(name: str, args: dict, channel: str = "api") -> str:
     risk = permissions.risk_of(name)
     try:
         if permissions.needs_approval(risk) and not config_dangerous_ok():
-            allowed, msg = permissions.request_approval(name, args, channel)
+            allowed, msg = permissions.request_approval(
+                name, args, channel, cancel_token=tok
+            )
+            if tok is not None:
+                tok.throw_if_cancelled()
             if not allowed:
                 return json.dumps({"error": f"Permission denied: {msg}"})
-        return json.dumps({"ok": True, "risk": risk, "result": fn(**args)})
+        with cancellation.bind_token(tok):
+            if tok is not None:
+                tok.throw_if_cancelled()
+            return json.dumps({"ok": True, "risk": risk, "result": fn(**args)})
+    except cancellation.CancelledError:
+        raise
     except TypeError as e:
         return json.dumps({"error": f"Bad arguments: {e}"})
     except Exception as e:

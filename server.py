@@ -484,6 +484,18 @@ def run_agent_cmd(body: Command):
     return agent_brain.run_agent(body.text, channel="api")
 
 
+@app.post("/agent/stop")
+def stop_agent(reason: str = "user_stop"):
+    import cancellation
+    cancelled = cancellation.cancel_active(reason)
+    try:
+        import voice_service
+        voice_service.stop_speaking()
+    except Exception:
+        pass
+    return {"ok": True, "cancelled": cancelled, "reason": reason}
+
+
 @app.websocket("/agent/ws")
 async def agent_ws(ws: WebSocket):
     origin = ws.headers.get("origin")
