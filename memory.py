@@ -72,7 +72,10 @@ def _init_schema(conn: sqlite3.Connection):
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts TEXT, tool TEXT, args TEXT, risk TEXT,
             channel TEXT, status TEXT DEFAULT 'pending',  -- pending|approved|denied|timeout
-            resolved_ts TEXT);
+            resolved_ts TEXT,
+            idempotency_key TEXT DEFAULT '',
+            expires_ts TEXT DEFAULT '',
+            executed INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS rules(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts TEXT, name TEXT, when_expr TEXT, then_cmd TEXT,
@@ -98,6 +101,22 @@ def _init_schema(conn: sqlite3.Connection):
             status TEXT DEFAULT 'active',    -- active|done|paused
             notes TEXT);
     """)
+    _migrate_approvals(conn)
+
+
+def _migrate_approvals(conn: sqlite3.Connection):
+    """Safely add S2b idempotency/expiry columns to pre-existing approvals tables."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
+    if "idempotency_key" not in cols:
+        conn.execute("ALTER TABLE approvals ADD COLUMN idempotency_key TEXT DEFAULT ''")
+    if "expires_ts" not in cols:
+        conn.execute("ALTER TABLE approvals ADD COLUMN expires_ts TEXT DEFAULT ''")
+    if "executed" not in cols:
+        conn.execute("ALTER TABLE approvals ADD COLUMN executed INTEGER DEFAULT 0")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_approvals_idem "
+        "ON approvals(idempotency_key, executed)"
+    )
 
 
 def _db() -> sqlite3.Connection:
@@ -124,7 +143,8 @@ def recent_messages(channel: str = "all", limit: int = 20) -> list[dict]:
         args.append(channel)
     q += " ORDER BY id DESC LIMIT ?"
     args.append(limit)
-    rows = _db().execute(q, args).fetchall()
+    with _lock:
+        rows = _db().execute(q, args).fetchall()
     return [dict(r) for r in reversed(rows)]
 
 
@@ -139,7 +159,8 @@ def add_task(title: str, due: str = None, notes: str = None) -> int:
 
 def list_tasks(status: str = "open") -> list[dict]:
     q = "SELECT * FROM tasks" + (" WHERE status=?" if status != "all" else "") + " ORDER BY id DESC"
-    rows = _db().execute(q, (status,) if status != "all" else ()).fetchall()
+    with _lock:
+        rows = _db().execute(q, (status,) if status != "all" else ()).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -161,8 +182,9 @@ def add_reminder(text: str, fire_at: str, repeat: str = "once") -> int:
 
 def due_reminders() -> list[dict]:
     now = _now()
-    rows = _db().execute(
-        "SELECT * FROM reminders WHERE done=0 AND fire_at<=?", (now,)).fetchall()
+    with _lock:
+        rows = _db().execute(
+            "SELECT * FROM reminders WHERE done=0 AND fire_at<=?", (now,)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -184,7 +206,9 @@ def mark_fired(reminder_id: int):
 
 def list_reminders(include_done=False) -> list[dict]:
     q = "SELECT * FROM reminders" + ("" if include_done else " WHERE done=0") + " ORDER BY fire_at"
-    return [dict(r) for r in _db().execute(q).fetchall()]
+    with _lock:
+        rows = _db().execute(q).fetchall()
+    return [dict(r) for r in rows]
 
 
 # ---------- notes ----------
@@ -197,12 +221,13 @@ def add_note(title: str, content: str, tags: str = "") -> int:
 
 
 def search_notes(query: str = "", limit: int = 10) -> list[dict]:
-    if query:
-        rows = _db().execute(
-            "SELECT * FROM notes WHERE title LIKE ? OR content LIKE ? OR tags LIKE ? "
-            "ORDER BY id DESC LIMIT ?", (f"%{query}%",) * 3 + (limit,)).fetchall()
-    else:
-        rows = _db().execute("SELECT * FROM notes ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    with _lock:
+        if query:
+            rows = _db().execute(
+                "SELECT * FROM notes WHERE title LIKE ? OR content LIKE ? OR tags LIKE ? "
+                "ORDER BY id DESC LIMIT ?", (f"%{query}%",) * 3 + (limit,)).fetchall()
+        else:
+            rows = _db().execute("SELECT * FROM notes ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -215,7 +240,8 @@ def log_activity(kind: str, detail: str):
 
 
 def recent_activity(limit: int = 50) -> list[dict]:
-    rows = _db().execute("SELECT * FROM activity ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    with _lock:
+        rows = _db().execute("SELECT * FROM activity ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -247,26 +273,67 @@ def habit_done(name: str) -> str:
 
 
 def list_habits() -> list[dict]:
-    return [dict(r) for r in _db().execute("SELECT * FROM habits").fetchall()]
+    with _lock:
+        rows = _db().execute("SELECT * FROM habits").fetchall()
+    return [dict(r) for r in rows]
 
 
 # ---------- approvals (permission system) ----------
-def add_approval(tool: str, args: dict, risk: str, channel: str) -> int:
+def _expire_stale_approvals_locked(now_dt: datetime | None = None) -> int:
+    """Mark pending approvals whose expires_ts has elapsed as status='timeout'."""
+    now_dt = now_dt or datetime.now()
+    rows = _db().execute(
+        "SELECT id, expires_ts FROM approvals "
+        "WHERE status='pending' AND expires_ts IS NOT NULL AND expires_ts != ''"
+    ).fetchall()
+    expired_ids = []
+    for r in rows:
+        try:
+            exp = datetime.fromisoformat(r["expires_ts"])
+        except ValueError:
+            continue
+        if exp.tzinfo is not None:
+            exp = exp.replace(tzinfo=None)
+        if exp <= now_dt:
+            expired_ids.append(r["id"])
+    if not expired_ids:
+        return 0
+    now_str = now_dt.isoformat(timespec="seconds")
+    placeholders = ",".join("?" for _ in expired_ids)
+    cur = _db().execute(
+        f"UPDATE approvals SET status='timeout', resolved_ts=? "
+        f"WHERE status='pending' AND id IN ({placeholders})",
+        [now_str, *expired_ids],
+    )
+    _db().commit()
+    return cur.rowcount
+
+
+def add_approval(tool: str, args: dict, risk: str, channel: str,
+                 idempotency_key: str = "", ttl_seconds: int | float = 120) -> int:
+    now_dt = datetime.now()
+    ts = now_dt.isoformat(timespec="seconds")
+    ttl = float(120 if ttl_seconds is None else ttl_seconds)
+    expires_ts = (now_dt + timedelta(seconds=ttl)).isoformat(timespec="microseconds")
     with _lock:
+        _expire_stale_approvals_locked(now_dt)
         c = _db().execute(
-            "INSERT INTO approvals(ts,tool,args,risk,channel) VALUES(?,?,?,?,?)",
-            (_now(), tool, json.dumps(args), risk, channel))
+            "INSERT INTO approvals(ts,tool,args,risk,channel,idempotency_key,expires_ts,executed) "
+            "VALUES(?,?,?,?,?,?,?,0)",
+            (ts, tool, json.dumps(args), risk, channel, idempotency_key or "", expires_ts))
         _db().commit()
         return c.lastrowid
 
 
 def pending_approvals() -> list[dict]:
-    rows = _db().execute(
-        "SELECT * FROM approvals WHERE status='pending' ORDER BY id").fetchall()
+    with _lock:
+        _expire_stale_approvals_locked()
+        rows = _db().execute(
+            "SELECT * FROM approvals WHERE status='pending' ORDER BY id").fetchall()
     out = []
     for r in rows:
         d = dict(r)
-        d["args"] = json.loads(d["args"])
+        d["args"] = json.loads(d["args"]) if isinstance(d["args"], str) else (d["args"] or {})
         out.append(d)
     return out
 
@@ -275,6 +342,7 @@ def resolve_approval(approval_id: int, status: str) -> bool:
     if status not in ("approved", "denied", "timeout"):
         return False
     with _lock:
+        _expire_stale_approvals_locked()
         cur = _db().execute(
             "UPDATE approvals SET status=?, resolved_ts=? WHERE id=? AND status='pending'",
             (status, _now(), approval_id))
@@ -283,12 +351,51 @@ def resolve_approval(approval_id: int, status: str) -> bool:
 
 
 def get_approval(approval_id: int) -> dict | None:
-    row = _db().execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+    with _lock:
+        _expire_stale_approvals_locked()
+        row = _db().execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
     if row is None:
         return None
     d = dict(row)
-    d["args"] = json.loads(d["args"])
+    d["args"] = json.loads(d["args"]) if isinstance(d["args"], str) else (d["args"] or {})
     return d
+
+
+def claim_approval_execution(approval_id: int) -> bool:
+    """Atomically claim an approved request for execution so it executes at most once."""
+    with _lock:
+        cur = _db().execute(
+            "UPDATE approvals SET executed=1 WHERE id=? AND status='approved' AND executed=0",
+            (approval_id,))
+        _db().commit()
+        return cur.rowcount == 1
+
+
+def was_executed_recently(idempotency_key: str, hours: int = 24) -> bool:
+    """Return True if an identical idempotency_key was executed within `hours` hours."""
+    if not idempotency_key:
+        return False
+    cutoff = datetime.now() - timedelta(hours=hours)
+    with _lock:
+        rows = _db().execute(
+            "SELECT ts, resolved_ts FROM approvals "
+            "WHERE idempotency_key=? AND executed=1 AND status='approved' "
+            "ORDER BY id DESC LIMIT 20",
+            (idempotency_key,),
+        ).fetchall()
+    for r in rows:
+        raw_ts = (r["resolved_ts"] or r["ts"] or "").strip()
+        if not raw_ts:
+            continue
+        try:
+            dt = datetime.fromisoformat(raw_ts)
+        except ValueError:
+            continue
+        if dt.tzinfo is not None:
+            dt = dt.replace(tzinfo=None)
+        if dt > cutoff:
+            return True
+    return False
 
 
 # ---------- event rules ----------
@@ -303,7 +410,9 @@ def add_rule(name: str, when_expr: str, then_cmd: str, cooldown_s: int = 300) ->
 
 def list_rules(enabled_only: bool = True) -> list[dict]:
     q = "SELECT * FROM rules" + (" WHERE enabled=1" if enabled_only else "") + " ORDER BY id"
-    return [dict(r) for r in _db().execute(q).fetchall()]
+    with _lock:
+        rows = _db().execute(q).fetchall()
+    return [dict(r) for r in rows]
 
 
 def set_rule_enabled(rule_id: int, enabled: bool):
@@ -339,7 +448,8 @@ def add_fact(content: str, tags: str = "", embedding: list | None = None,
 
 
 def all_facts() -> list[dict]:
-    rows = _db().execute("SELECT * FROM facts ORDER BY id DESC").fetchall()
+    with _lock:
+        rows = _db().execute("SELECT * FROM facts ORDER BY id DESC").fetchall()
     out = []
     for r in rows:
         d = dict(r)
@@ -365,7 +475,8 @@ def set_pref(key: str, value: str):
 
 
 def get_pref(key: str, default: str = None) -> str | None:
-    row = _db().execute("SELECT value FROM preferences WHERE key=?", (key,)).fetchone()
+    with _lock:
+        row = _db().execute("SELECT value FROM preferences WHERE key=?", (key,)).fetchone()
     return row["value"] if row else default
 
 
@@ -400,27 +511,29 @@ def end_session(summary: str = "") -> int:
 
 
 def current_session() -> dict | None:
-    row = _db().execute(
-        "SELECT * FROM sessions WHERE ended IS NULL ORDER BY id DESC").fetchone()
-    if row is None:
-        return None
-    d = dict(row)
-    d["events"] = [dict(r) for r in _db().execute(
-        "SELECT ts,text FROM session_events WHERE session_id=? ORDER BY id",
-        (d["id"],)).fetchall()]
-    return d
+    with _lock:
+        row = _db().execute(
+            "SELECT * FROM sessions WHERE ended IS NULL ORDER BY id DESC").fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["events"] = [dict(r) for r in _db().execute(
+            "SELECT ts,text FROM session_events WHERE session_id=? ORDER BY id",
+            (d["id"],)).fetchall()]
+        return d
 
 
 def last_finished_session() -> dict | None:
-    row = _db().execute(
-        "SELECT * FROM sessions WHERE ended IS NOT NULL ORDER BY id DESC").fetchone()
-    if row is None:
-        return None
-    d = dict(row)
-    d["events"] = [dict(r) for r in _db().execute(
-        "SELECT ts,text FROM session_events WHERE session_id=? ORDER BY id",
-        (d["id"],)).fetchall()]
-    return d
+    with _lock:
+        row = _db().execute(
+            "SELECT * FROM sessions WHERE ended IS NOT NULL ORDER BY id DESC").fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["events"] = [dict(r) for r in _db().execute(
+            "SELECT ts,text FROM session_events WHERE session_id=? ORDER BY id",
+            (d["id"],)).fetchall()]
+        return d
 
 
 # ---------- long-running goals ----------
@@ -436,7 +549,8 @@ def add_goal(title: str, deadline: str = "", subgoals: list[str] | None = None) 
 
 def list_goals(status: str = "active") -> list[dict]:
     q = "SELECT * FROM goals" + (" WHERE status=?" if status != "all" else "") + " ORDER BY id DESC"
-    rows = _db().execute(q, (status,) if status != "all" else ()).fetchall()
+    with _lock:
+        rows = _db().execute(q, (status,) if status != "all" else ()).fetchall()
     out = []
     for r in rows:
         d = dict(r)

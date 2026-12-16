@@ -1,6 +1,7 @@
 """Tool registry: built-in tools + auto-loaded skills, all with risk levels.
 `execute_tool` enforces the permission system (see permissions.py)."""
 
+import inspect
 import json
 import re
 
@@ -584,6 +585,23 @@ def to_openai_schema(tools_list: list[dict] | None = None) -> list:
     } for t in items]
 
 
+def _request_approval_compat(name: str, args: dict, channel: str,
+                             idempotency_key: str, cancel_token) -> tuple[bool, str]:
+    """Call permissions.request_approval while staying compatible with test mocks."""
+    fn = permissions.request_approval
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    kwargs = {}
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if accepts_var_kw or "idempotency_key" in params:
+        kwargs["idempotency_key"] = idempotency_key
+    if accepts_var_kw or "cancel_token" in params:
+        kwargs["cancel_token"] = cancel_token
+    return fn(name, args, channel, **kwargs)
+
+
 def execute_tool(name: str, args: dict, channel: str = "api",
                  cancel_token=None) -> str:
     """Dispatch with safety + permission gates. Returns JSON string (never raises
@@ -605,15 +623,32 @@ def execute_tool(name: str, args: dict, channel: str = "api",
             memory.log_activity("blocked_tool", f"{name}: {payload[:200]}")
             return json.dumps({"error": "Blocked by dangerous-command safety gate."})
     risk = permissions.risk_of(name)
+    idempotency_key = ""
+    if risk in ("medium", "high", "critical"):
+        idempotency_key = permissions.make_idempotency_key(name, args)
+        if memory.was_executed_recently(idempotency_key, hours=24):
+            memory.log_activity("deduplicated_tool", f"{name}: {idempotency_key}")
+            return json.dumps({
+                "ok": True,
+                "deduplicated": True,
+                "risk": risk,
+                "result": "Already executed within 24h.",
+            })
     try:
         if permissions.needs_approval(risk) and not config_dangerous_ok():
-            allowed, msg = permissions.request_approval(
-                name, args, channel, cancel_token=tok
+            permissions.clear_last_approval_id()
+            allowed, msg = _request_approval_compat(
+                name, args, channel, idempotency_key, tok
             )
+            approval_id = permissions.consume_last_approval_id()
             if tok is not None:
                 tok.throw_if_cancelled()
             if not allowed:
                 return json.dumps({"error": f"Permission denied: {msg}"})
+            if approval_id is not None and not memory.claim_approval_execution(approval_id):
+                return json.dumps({
+                    "error": f"Permission denied: approval #{approval_id} already claimed or invalid."
+                })
         with cancellation.bind_token(tok):
             if tok is not None:
                 tok.throw_if_cancelled()
