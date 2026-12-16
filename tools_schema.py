@@ -484,6 +484,11 @@ DOMAIN_GROUPS: list[tuple[tuple[str, ...], set[str]]] = [
         {"contacts_lookup", "contacts_add_or_update", "contacts_import_csv",
          "contacts_sync_phone"},
     ),
+    (
+        ("whatsapp", "send message", "reply on whatsapp", "whatsapp message",
+         "read whatsapp", "recent whatsapp", "group chat"),
+        {"whatsapp_send", "whatsapp_read_recent"},
+    ),
 ]
 
 
