@@ -100,6 +100,16 @@ def _init_schema(conn: sqlite3.Connection):
             subgoals TEXT DEFAULT '[]',      -- JSON [{title, done}]
             status TEXT DEFAULT 'active',    -- active|done|paused
             notes TEXT);
+        CREATE TABLE IF NOT EXISTS contacts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            aliases TEXT DEFAULT '',
+            phone TEXT DEFAULT '',
+            email TEXT DEFAULT '',
+            whatsapp_id TEXT DEFAULT '',
+            notes TEXT DEFAULT '',
+            updated_ts TEXT);
+        CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
     """)
     _migrate_approvals(conn)
 
@@ -583,6 +593,94 @@ def update_goal(goal_id: int, progress: int = None, status: str = None,
             (progress, status, json.dumps(subs), notes, goal_id))
         _db().commit()
         return f"Goal #{goal_id} updated (progress {progress or row['progress']}%)."
+
+
+# ---------- contacts ----------
+def upsert_contact(name: str, aliases: str = "", phone: str = "",
+                   email: str = "", whatsapp_id: str = "", notes: str = "") -> int:
+    """Insert or update a contact matched by name (case-insensitive) or non-empty phone."""
+    clean_name = (name or "").strip()
+    clean_aliases = (aliases or "").strip()
+    clean_phone = (phone or "").strip()
+    clean_email = (email or "").strip()
+    clean_wa = (whatsapp_id or "").strip()
+    clean_notes = (notes or "").strip()
+    now = _now()
+    with _lock:
+        row = None
+        if clean_name:
+            row = _db().execute(
+                "SELECT * FROM contacts WHERE LOWER(name)=LOWER(?)",
+                (clean_name,),
+            ).fetchone()
+        if row is None and clean_phone:
+            row = _db().execute(
+                "SELECT * FROM contacts WHERE phone=?",
+                (clean_phone,),
+            ).fetchone()
+        if row is not None:
+            _db().execute(
+                "UPDATE contacts SET name=?, aliases=?, phone=?, email=?, "
+                "whatsapp_id=?, notes=?, updated_ts=? WHERE id=?",
+                (
+                    clean_name or row["name"],
+                    clean_aliases or row["aliases"],
+                    clean_phone or row["phone"],
+                    clean_email or row["email"],
+                    clean_wa or row["whatsapp_id"],
+                    clean_notes or row["notes"],
+                    now,
+                    row["id"],
+                ),
+            )
+            _db().commit()
+            return row["id"]
+        c = _db().execute(
+            "INSERT INTO contacts(name,aliases,phone,email,whatsapp_id,notes,updated_ts) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (clean_name, clean_aliases, clean_phone, clean_email, clean_wa, clean_notes, now),
+        )
+        _db().commit()
+        return c.lastrowid
+
+
+def search_contacts(query: str = "", limit: int = 20) -> list[dict]:
+    """Search contacts by name, aliases, phone, email, whatsapp_id, or notes."""
+    q = (query or "").strip()
+    with _lock:
+        if not q:
+            rows = _db().execute(
+                "SELECT * FROM contacts ORDER BY LOWER(name) ASC, id ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        like = f"%{q}%"
+        digits = "".join(ch for ch in q if ch.isdigit())
+        if len(digits) >= 4:
+            rows = _db().execute(
+                "SELECT * FROM contacts WHERE name LIKE ? OR aliases LIKE ? OR "
+                "phone LIKE ? OR phone LIKE ? OR email LIKE ? OR whatsapp_id LIKE ? OR notes LIKE ? "
+                "ORDER BY LOWER(name) ASC, id ASC LIMIT ?",
+                (like, like, like, f"%{digits}%", like, like, like, limit),
+            ).fetchall()
+        else:
+            rows = _db().execute(
+                "SELECT * FROM contacts WHERE name LIKE ? OR aliases LIKE ? OR "
+                "phone LIKE ? OR email LIKE ? OR whatsapp_id LIKE ? OR notes LIKE ? "
+                "ORDER BY LOWER(name) ASC, id ASC LIMIT ?",
+                (like, like, like, like, like, like, limit),
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_contacts(limit: int = 100) -> list[dict]:
+    """List contacts ordered by name."""
+    with _lock:
+        rows = _db().execute(
+            "SELECT * FROM contacts ORDER BY LOWER(name) ASC, id ASC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 # ---------- daily briefing ----------

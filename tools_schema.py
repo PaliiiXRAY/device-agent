@@ -399,6 +399,7 @@ PINNED_CORE_TOOLS = {
     "memory_recall",
     "desktop_open_app",
     "desktop_volume",
+    "contacts_lookup",
 }
 
 CORE_TOOLS = {
@@ -475,6 +476,13 @@ DOMAIN_GROUPS: list[tuple[tuple[str, ...], set[str]]] = [
          "plan", "day", "delete", "wipe", "hour"),
         {"memory_search_notes", "memory_habit_done", "memory_log_activity",
          "memory_recent_activity", "dsa_due_reviews"},
+    ),
+    (
+        ("contact", "contacts", "phone number", "number of", "email of",
+         "address book", "save contact", "add contact", "lookup contact",
+         "sync contacts", "import contacts"),
+        {"contacts_lookup", "contacts_add_or_update", "contacts_import_csv",
+         "contacts_sync_phone"},
     ),
 ]
 
