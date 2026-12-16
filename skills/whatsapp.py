@@ -15,6 +15,7 @@ from skills import contacts
 
 _PHONE_LAUNCH_WAIT_S = 1.5
 _DESKTOP_SEARCH_WAIT_S = 0.7
+_DESKTOP_OPEN_WAIT_S = 0.4
 _DESKTOP_SEND_WAIT_S = 0.5
 _desktop_degraded = False
 
@@ -27,6 +28,20 @@ def _check_cancelled() -> None:
     tok = cancellation.current_token()
     if tok is not None:
         tok.throw_if_cancelled()
+
+
+def _wait_or_cancel(seconds: float) -> None:
+    """Sleep up to `seconds`, waking immediately if the active CancellationToken cancels."""
+    if seconds <= 0:
+        _check_cancelled()
+        return
+    tok = cancellation.current_token()
+    if tok is not None:
+        if tok.wait(seconds):
+            tok.throw_if_cancelled()
+        tok.throw_if_cancelled()
+    else:
+        time.sleep(seconds)
 
 
 def _digits(value: str) -> str:
@@ -173,6 +188,18 @@ def _ctrl_type(ctrl) -> str:
         return ""
 
 
+def _window_process_name(cand, psutil_mod) -> str:
+    if psutil_mod is None:
+        return ""
+    try:
+        pid = getattr(cand.element_info, "process_id", None)
+        if not pid:
+            return ""
+        return (psutil_mod.Process(int(pid)).name() or "").strip().lower()
+    except Exception:
+        return ""
+
+
 def _get_whatsapp_window():
     """Locate and return the pywinauto UIA window wrapper for WhatsApp.Root.exe."""
     if platform.system() != "Windows":
@@ -185,24 +212,39 @@ def _get_whatsapp_window():
     except Exception as exc:
         raise DesktopUIAError(f"pywinauto unavailable: {exc}") from exc
 
-    win = None
     try:
         import psutil
-        for proc in psutil.process_iter(["pid", "name"]):
-            pname = (proc.info.get("name") or "").lower()
-            if pname in ("whatsapp.root.exe", "whatsapp.exe"):
+    except Exception:
+        psutil = None
+
+    win = None
+    if psutil is not None:
+        try:
+            procs = list(psutil.process_iter(["pid", "name"]))
+        except Exception:
+            procs = []
+        for proc in procs:
+            try:
+                pname = (proc.info.get("name") or "").lower()
+                if pname not in ("whatsapp.root.exe", "whatsapp.exe"):
+                    continue
                 app = Application(backend="uia").connect(process=proc.info["pid"])
                 cand = app.top_window()
                 if cand is not None:
                     win = cand
                     break
-    except Exception:
-        win = None
+            except Exception:
+                continue
 
     if win is None:
         desk = Desktop(backend="uia")
         for cand in desk.windows():
-            if "whatsapp" in (_ctrl_text(cand)).lower():
+            pname = _window_process_name(cand, psutil)
+            norm_title = " ".join(_ctrl_text(cand).lower().split())
+            if pname in ("whatsapp.root.exe", "whatsapp.exe"):
+                win = cand
+                break
+            if pname in ("applicationframehost.exe", "") and norm_title == "whatsapp":
                 win = cand
                 break
 
@@ -314,10 +356,11 @@ def _enter_text_into_control(ctrl, text: str) -> None:
 
 def _desktop_search_and_open(target: str) -> str:
     """Focus WhatsApp Desktop, search `target`, open chat, and return active chat header."""
+    _check_cancelled()
     win = _get_whatsapp_window()
     search_box = _find_search_box(win)
     _enter_text_into_control(search_box, target)
-    time.sleep(_DESKTOP_SEARCH_WAIT_S)
+    _wait_or_cancel(_DESKTOP_SEARCH_WAIT_S)
 
     target_low = target.strip().lower()
     clicked = False
@@ -335,17 +378,18 @@ def _desktop_search_and_open(target: str) -> str:
 
     if not clicked:
         search_box.type_keys("{DOWN}{ENTER}")
-    time.sleep(0.4)
+    _wait_or_cancel(_DESKTOP_OPEN_WAIT_S)
     return _read_active_chat_header(win)
 
 
 def _desktop_type_and_send(message: str) -> None:
     """Type `message` into the active WhatsApp Desktop chat composer and press Enter."""
+    _check_cancelled()
     win = _get_whatsapp_window()
     composer = _find_composer(win)
     _enter_text_into_control(composer, message)
     composer.type_keys("{ENTER}")
-    time.sleep(_DESKTOP_SEND_WAIT_S)
+    _wait_or_cancel(_DESKTOP_SEND_WAIT_S)
 
 
 def _verify_message_sent(message: str) -> bool | None:
@@ -393,8 +437,7 @@ def _phone_fallback_send(phone: str, message: str, target_label: str = "") -> st
     except Exception as exc:
         return f"Phone fallback ADB launch failed for {target_label or norm}: {type(exc).__name__}: {exc}"
 
-    if _PHONE_LAUNCH_WAIT_S > 0:
-        time.sleep(_PHONE_LAUNCH_WAIT_S)
+    _wait_or_cancel(_PHONE_LAUNCH_WAIT_S)
 
     _check_cancelled()
     label = target_label or norm
@@ -483,6 +526,73 @@ def _desktop_read_recent() -> str:
     return "\n".join(lines[-25:])
 
 
+_NOTIF_CONTENT_KEYS = (
+    "android.title",
+    "android.conversationtitle",
+    "android.text",
+    "android.bigtext",
+    "android.subtext",
+    "android.textlines",
+    "android.messages",
+    "tickertext=",
+)
+
+
+def _extract_whatsapp_notifications(dump: str) -> str:
+    """Extract WhatsApp NotificationRecord message fields (or inline WhatsApp lines) from dumpsys."""
+    lines = (dump or "").splitlines()
+    extracted: list[str] = []
+    record_state = "none"  # "none" | "whatsapp" | "other"
+    block_indent = 0
+    block_lines: list[str] = []
+    block_fallback: list[str] = []
+
+    def _flush_block() -> None:
+        nonlocal block_lines, block_fallback
+        if block_lines:
+            extracted.extend(block_lines)
+        elif block_fallback:
+            extracted.extend(block_fallback[:6])
+        block_lines = []
+        block_fallback = []
+
+    for line in lines:
+        stripped = line.strip()
+        low = stripped.lower()
+        indent = len(line) - len(line.lstrip())
+
+        if re.match(r"^NotificationRecord\b", stripped):
+            if record_state == "whatsapp":
+                _flush_block()
+            record_state = "whatsapp" if "whatsapp" in low else "other"
+            block_indent = indent
+            continue
+
+        if record_state != "none":
+            if not stripped:
+                continue
+            if indent <= block_indent and not stripped.startswith(("extras=", "notification=", ")", "}")):
+                if record_state == "whatsapp":
+                    _flush_block()
+                record_state = "none"
+            elif record_state == "whatsapp":
+                if any(k in low for k in _NOTIF_CONTENT_KEYS):
+                    block_lines.append(stripped)
+                elif not stripped.startswith(("uid=", "notification=", "extras=", ")", "{", "}")):
+                    block_fallback.append(stripped)
+                continue
+            else:
+                continue
+
+        if "whatsapp" in low:
+            extracted.append(stripped)
+
+    if record_state == "whatsapp":
+        _flush_block()
+
+    return "\n".join(extracted[-25:])
+
+
 def _raw_recent_messages() -> str:
     """Fetch recent raw WhatsApp messages from Desktop UIA or Android notifications."""
     try:
@@ -498,10 +608,7 @@ def _raw_recent_messages() -> str:
             raise RuntimeError(
                 f"WhatsApp Desktop unavailable ({desktop_exc}); phone notifications unavailable ({adb_exc})."
             ) from adb_exc
-        wa_lines = [ln for ln in (dump or "").splitlines() if "whatsapp" in ln.lower()]
-        if wa_lines:
-            return "\n".join(wa_lines[-25:])
-        return ""
+        return _extract_whatsapp_notifications(dump)
 
 
 def _read_recent() -> str:
