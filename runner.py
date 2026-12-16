@@ -10,6 +10,7 @@ Starts:
 
 Ctrl+C stops everything."""
 
+import json
 import os
 import sys
 import threading
@@ -81,6 +82,7 @@ def _setup_rotating_log():
 import agent_brain
 import config
 import memory
+import model_registry
 import scheduler_service
 import voice_service
 
@@ -112,12 +114,28 @@ def banner():
     """)
     print(f"  dashboard : http://localhost:{config.SERVER_PORT}")
     print(f"  wake word : say \"{config.WAKE_WORDS[0]}\" followed by a command")
-    print(f"  provider  : {config.LLM_PROVIDER} / {config.LLM_MODEL}")
+    print(f"  provider  : {agent_brain.active_backend_label()}")
     print(f"  phone     : {config.ADB_HOST}\n")
+
+
+def init_models() -> dict:
+    """Configure RTX 3050 Ollama env defaults and run live endpoint discovery."""
+    os.environ.setdefault("OLLAMA_FLASH_ATTENTION", "1")
+    os.environ.setdefault("OLLAMA_KV_CACHE_TYPE", "q8_0")
+    snapshot = model_registry.refresh_models(config.GROQ_API_KEY, config.OLLAMA_URL)
+    status = model_registry.status_snapshot()
+    print(f"[runner] models ready: {snapshot}")
+    memory.log_activity("models", json.dumps(snapshot))
+    if not status.get("ollama_online"):
+        agent_brain._speak_hud({"status": "warning", "detail": "Local Ollama offline — cloud-only mode"})
+    else:
+        agent_brain._speak_hud({"status": "models", "aliases": snapshot})
+    return snapshot
 
 
 def main():
     _setup_rotating_log()
+    init_models()
     banner()
     memory.log_activity("startup", "runner.py started all services.")
 

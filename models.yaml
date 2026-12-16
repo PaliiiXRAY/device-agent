@@ -1,0 +1,38 @@
+aliases:
+  stt:
+    - whisper-large-v3-turbo
+    - local:faster-whisper-small
+  fast:                       # ~90% of turns: intent/routing, simple tool calls
+    - openai/gpt-oss-20b
+    - llama-3.1-8b-instant
+    - ollama:llama3.2:3b
+  reasoning:                  # multi-step planning & recovery only
+    - openai/gpt-oss-120b
+    - qwen/qwen3.8-27b
+    - llama-3.3-70b-versatile
+    - ollama:llama3.2:3b
+
+behavior:
+  health_check_on_startup: true
+  fallback_on: [timeout, "429", 5xx, malformed_json]
+  timeouts:
+    stt: 10
+    fast: 8
+    reasoning: 20
+  max_retries: 2
+  retry_base_delay_s: 0.25
+  ollama_num_ctx: 4096
+  ollama_max_tools: 12
+  rate_limit_backoff_s: 5
+  recovery_threshold: 3
+  bucket_max_wait_s: 3
+  limits:
+    stt:
+      rpm: 20
+      tpm: 100000
+    fast:
+      rpm: 30
+      tpm: 6000
+    reasoning:
+      rpm: 30
+      tpm: 6000

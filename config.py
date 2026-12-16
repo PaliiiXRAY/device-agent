@@ -6,15 +6,40 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+def _yaml_default_model(alias: str, fallback: str = "") -> str:
+    """Resolve the first non-local model candidate for `alias` from models.yaml."""
+    try:
+        import yaml
+
+        path = os.getenv(
+            "MODELS_YAML_PATH",
+            os.path.join(os.path.dirname(__file__), "models.yaml"),
+        )
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+            for cand in (data.get("aliases") or {}).get(alias, []) or []:
+                s = str(cand).strip()
+                if s and not s.startswith(("local:", "ollama:")):
+                    return s
+    except Exception:
+        pass
+    return fallback
+
+
 # --- LLM ---
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai").lower()   # openai | gemini | groq
+MODELS_YAML_PATH = os.getenv(
+    "MODELS_YAML_PATH", os.path.join(os.path.dirname(__file__), "models.yaml")
+)
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "auto").lower()   # auto | groq | openai | gemini | ollama
 LLM_MODEL = os.getenv("LLM_MODEL", "gpt-4o")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "") or _yaml_default_model("reasoning")
 STT_PROVIDER = os.getenv("STT_PROVIDER", "auto").lower()     # auto | groq | local
-GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "") or _yaml_default_model("stt")
 
 # --- Phone ---
 ADB_HOST = os.getenv("ADB_HOST", "127.0.0.1:5555")

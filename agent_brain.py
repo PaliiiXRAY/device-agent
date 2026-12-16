@@ -7,15 +7,19 @@
 - Respects modes (normal/focus/coding/meeting/night/emergency)."""
 
 import json
+import os
 import platform
 import threading
 from datetime import datetime
+from types import SimpleNamespace
 
+import cancellation
 import config
 import memory
+import model_registry
 import modes
-import tools_schema
 import semantic
+import tools_schema
 
 SYSTEM_PROMPT = """You are {name}, a helpful personal assistant controlling two devices:
 1. A {os_name} desktop (desktop_*, windows_*, web_*, browser_* tools).
@@ -103,30 +107,80 @@ def get_client():
     return _primary_client()
 
 
+def _on_local_fallback(notice: str):
+    """Spoken + HUD one-time notification when circuit breaker switches to Ollama."""
+    _speak("voice", notice)
+    _speak_hud({"status": "local_fallback", "says": notice})
+
+
+def get_provider_client() -> model_registry.ProviderClient:
+    """Return the shared config-driven ProviderClient wired to voice/HUD notices."""
+    client = model_registry.get_default_client()
+    client.circuit_breaker.set_on_local_fallback(_on_local_fallback)
+    return client
+
+
+def _use_model_registry() -> bool:
+    """Use `models.yaml` aliases unless explicitly overridden to Gemini/OpenAI."""
+    if config.LLM_PROVIDER == "gemini" and config.GEMINI_API_KEY:
+        return False
+    if (
+        config.LLM_PROVIDER == "openai"
+        and config.OPENAI_API_KEY
+        and not config.OPENAI_API_KEY.startswith("sk-...")
+        and not config.GROQ_API_KEY
+    ):
+        return False
+    return True
+
+
 def _primary_client():
-    import os
     from openai import OpenAI
     if config.LLM_PROVIDER == "gemini":
         return OpenAI(api_key=config.GEMINI_API_KEY,
                       base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
     if config.LLM_PROVIDER == "groq" or (config.GROQ_API_KEY and config.LLM_PROVIDER == "auto"):
         return OpenAI(api_key=config.GROQ_API_KEY,
-                      base_url="https://api.groq.com/openai/v1")
-    base_url = os.getenv("OPENAI_BASE_URL") or None
+                      base_url=model_registry.GROQ_BASE_URL)
+    base_url = os.getenv("OPENAI_BASE_URL") or (
+        None if config.OPENAI_API_KEY else f"{model_registry.normalize_ollama_url()}/v1"
+    )
     return OpenAI(api_key=config.OPENAI_API_KEY or "ollama", base_url=base_url)
 
 
 def active_backend_label() -> str:
     """Human-readable label of which brain model/provider is currently active."""
-    import os
     if config.LLM_PROVIDER == "gemini":
         return f"gemini/{config.LLM_MODEL}"
-    if config.LLM_PROVIDER == "groq" or (config.GROQ_API_KEY and config.LLM_PROVIDER == "auto"):
-        return f"groq/{config.GROQ_MODEL}"
+    if not _use_model_registry():
+        return f"{config.LLM_PROVIDER}/{config.LLM_MODEL}"
     base_url = os.getenv("OPENAI_BASE_URL", "")
-    if "11434" in base_url:
-        return f"ollama/{config.LLM_MODEL}"
-    return f"{config.LLM_PROVIDER}/{config.LLM_MODEL}"
+    if "11434" in base_url and not config.GROQ_API_KEY:
+        return f"ollama/{model_registry.resolve_ollama_model('fast')}"
+    return get_provider_client().active_backend_label("fast")
+
+
+def _dict_to_msg(msg_dict: dict):
+    """Wrap a normalized dict message into an attribute-accessible message object."""
+    raw_calls = msg_dict.get("tool_calls") or None
+    calls = None
+    if raw_calls:
+        calls = [
+            SimpleNamespace(
+                id=c.get("id", ""),
+                type=c.get("type", "function"),
+                function=SimpleNamespace(
+                    name=(c.get("function") or {}).get("name", ""),
+                    arguments=(c.get("function") or {}).get("arguments", "{}"),
+                ),
+            )
+            for c in raw_calls
+        ]
+    return SimpleNamespace(
+        role=msg_dict.get("role", "assistant"),
+        content=msg_dict.get("content"),
+        tool_calls=calls,
+    )
 
 
 def _msg_to_dict(msg) -> dict:
@@ -151,28 +205,56 @@ def _msg_to_dict(msg) -> dict:
     return out
 
 
-def _chat(client, model, messages, tools=None):
-    """chat.completions wrapper with automatic Ollama fallback. Returns
-    (message, backend_name, usage). Raises only if both backends fail."""
-    import os
+def _chat(client, model, messages, tools=None, *, alias=None, cancel_token=None):
+    """chat.completions wrapper routing through ProviderClient or direct SDK client.
+
+    Returns `(message, backend_name, usage)` where `message` exposes `.content`
+    and `.tool_calls`. Raises only if all providers fail or cancellation fires.
+    """
     effective_tools = tools_schema.to_openai_schema() if tools is None else tools
-    kwargs = {"model": model, "messages": messages}
+    tok = cancel_token if cancel_token is not None else cancellation.current_token()
+    if tok is not None:
+        tok.throw_if_cancelled()
+
+    if alias is not None or client is None or isinstance(client, model_registry.ProviderClient):
+        provider = client if isinstance(client, model_registry.ProviderClient) else get_provider_client()
+        msg_dict, backend, usage = provider.complete(
+            alias or model, messages, tools=effective_tools, cancel_token=tok
+        )
+        return _dict_to_msg(msg_dict), backend, usage
+
+    kwargs: dict = {"model": model, "messages": messages}
     if effective_tools:
         kwargs["tools"] = effective_tools
+    base_url = str(getattr(client, "base_url", "") or "")
+    if "11434" in base_url:
+        kwargs["extra_body"] = {"options": {"num_ctx": model_registry.ollama_num_ctx()}}
     try:
         resp = client.chat.completions.create(**kwargs)
         return resp.choices[0].message, "primary", _usage(resp)
+    except cancellation.CancelledError:
+        raise
     except Exception as primary_err:
-        base_url = str(getattr(client, "base_url", "") or "")
         if "11434" in base_url:
             raise primary_err
-        ollama_model = os.getenv("OLLAMA_MODEL", "llama3.1")
+        ollama_model = model_registry.resolve_ollama_model("fast")
+        if not ollama_model:
+            raise primary_err
         try:
             from openai import OpenAI
-            local = OpenAI(api_key="ollama", base_url="http://localhost:11434/v1")
-            local_kwargs = {"model": ollama_model, "messages": messages}
-            if effective_tools:
-                local_kwargs["tools"] = effective_tools
+            local = OpenAI(
+                api_key="ollama",
+                base_url=f"{model_registry.normalize_ollama_url()}/v1",
+                max_retries=0,
+            )
+            local_tools = list(effective_tools)[:12] if effective_tools else None
+            local_kwargs: dict = {
+                "model": ollama_model,
+                "messages": messages,
+                "extra_body": {"options": {"num_ctx": model_registry.ollama_num_ctx()}},
+            }
+            if local_tools:
+                local_kwargs["tools"] = local_tools
             resp = local.chat.completions.create(**local_kwargs)
             return resp.choices[0].message, f"ollama({ollama_model})", _usage(resp)
         except Exception:
@@ -193,7 +275,9 @@ def tool_selection_probe(user_command: str) -> dict:
     cheap way to measure tool selection without side effects."""
     import time
     tools_schema.load_all_skills()
-    client = _primary_client()
+    use_reg = _use_model_registry()
+    client = get_provider_client() if use_reg else _primary_client()
+    target = _route_alias(user_command, "execute") if use_reg else _route_model(user_command, "execute")
     messages = [{"role": "system", "content": SYSTEM_PROMPT.format(
         name=config.ASSISTANT_NAME, os_name=platform.system(), adb=config.ADB_HOST,
         now=datetime.now().strftime("%Y-%m-%d %H:%M %A"), verbosity=modes.verbosity())},
@@ -201,8 +285,7 @@ def tool_selection_probe(user_command: str) -> dict:
     t0 = time.perf_counter()
     try:
         scoped = tools_schema.select_tools_for_command(user_command)
-        msg, backend, usage = _chat(client, _route_model(user_command, "execute"),
-                                    messages, tools=scoped)
+        msg, backend, usage = _chat(client, target, messages, tools=scoped)
         latency_ms = int((time.perf_counter() - t0) * 1000)
         calls = []
         for c in (msg.tool_calls or []):
@@ -329,17 +412,25 @@ def _rescue_pseudo_tool_call(content: str):
     return name, (args if isinstance(args, dict) else {})
 
 
-def _route_model(user_command: str, phase: str) -> str:
-    """Cheap commands (short, single intent) and planning run on the fast
-    model; everything else on the strong model. Saves tokens aggressively."""
-    if config.LLM_PROVIDER == "groq" or (config.GROQ_API_KEY and config.LLM_PROVIDER == "auto"):
-        return config.GROQ_MODEL
-    if not FAST_MODEL:
-        return config.LLM_MODEL
+def _route_alias(user_command: str, phase: str) -> str:
+    """Return 'fast' for planning and short single commands, 'reasoning' otherwise."""
     if phase == "plan":
-        return FAST_MODEL
+        return "fast"
     if len(user_command.split()) <= SIMPLE_MAX_WORDS and "\n" not in user_command:
-        return FAST_MODEL
+        return "fast"
+    return "reasoning"
+
+
+def _route_model(user_command: str, phase: str) -> str:
+    """Resolve model name for `phase` via `models.yaml` (or explicit FAST_MODEL override)."""
+    alias = _route_alias(user_command, phase)
+    if FAST_MODEL:
+        return FAST_MODEL if alias == "fast" else config.LLM_MODEL
+    if not _use_model_registry():
+        return config.LLM_MODEL
+    candidates = model_registry.resolve_alias(alias)
+    if candidates:
+        return candidates[0].removeprefix("ollama:")
     return config.LLM_MODEL
 
 
@@ -381,7 +472,8 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
     try:
         tools_schema.load_all_skills()
         scoped_tools = tools_schema.select_tools_for_command(user_command)
-        client = _primary_client()
+        use_reg = _use_model_registry()
+        client = get_provider_client() if use_reg else _primary_client()
         _speak_hud({"asked": user_command})
 
         # --- planning phase (skipped for voice & short commands to cut latency) ---
@@ -389,7 +481,8 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
         if should_plan:
             try:
                 tok.throw_if_cancelled()
-                plan_text = _plan(client, _route_model(user_command, "plan"), user_command)
+                plan_target = "fast" if use_reg else _route_model(user_command, "plan")
+                plan_text = _plan(client, plan_target, user_command)
             except cancellation.CancelledError:
                 raise
             except Exception:
@@ -450,8 +543,11 @@ def run_agent(user_command: str, channel: str = "api", context: str = "",
                                     "latency_ms": int((_time.perf_counter() - _t0) * 1000),
                                     "tokens": tokens}}
             tok.throw_if_cancelled()
-            msg, backend, usage = _chat(client, _route_model(user_command, "execute"),
-                                        messages, tools=scoped_tools)
+            if use_reg:
+                exec_target = "reasoning" if any(fail_counts.values()) else _route_alias(user_command, "execute")
+            else:
+                exec_target = _route_model(user_command, "execute")
+            msg, backend, usage = _chat(client, exec_target, messages, tools=scoped_tools)
             tok.throw_if_cancelled()
             tokens["prompt_tokens"] += usage["prompt_tokens"]
             tokens["completion_tokens"] += usage["completion_tokens"]

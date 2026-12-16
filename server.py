@@ -152,7 +152,7 @@ def decide_latest(decision: str):
 @app.get("/health")
 def health():
     import os
-    import urllib.request
+    import model_registry
     import modes
     import voice_service
     wal = None
@@ -160,25 +160,24 @@ def health():
         wal = memory._db().execute("PRAGMA journal_mode").fetchone()[0]
     except Exception:
         pass
-    ollama_ok, ollama_models = False, []
-    try:
-        with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=1.5) as r:
-            data = json.loads(r.read())
-            ollama_ok = True
-            ollama_models = [m.get("name") for m in data.get("models", []) if m.get("name")]
-    except Exception:
-        pass
+    ollama_models = sorted(model_registry._fetch_ollama_models(config.OLLAMA_URL))
+    ollama_ok = bool(ollama_models)
+    reg_status = model_registry.status_snapshot()
+    backend_label = agent_brain.active_backend_label()
+    active_model = backend_label.split("/", 1)[1] if "/" in backend_label else config.LLM_MODEL
     return {
         "status": "ok",
         "assistant": config.ASSISTANT_NAME,
         "provider": config.LLM_PROVIDER,
-        "model": config.GROQ_MODEL if (config.LLM_PROVIDER == "groq" or (config.GROQ_API_KEY and config.LLM_PROVIDER == "auto")) else config.LLM_MODEL,
-        "brain_backend": agent_brain.active_backend_label(),
+        "model": active_model,
+        "brain_backend": backend_label,
         "stt_backend": voice_service.active_stt_label(),
         "speaker_lock": __import__("speaker_id").status(),
         "base_url": os.getenv("OPENAI_BASE_URL", ""),
         "ollama_online": ollama_ok,
         "ollama_models": ollama_models,
+        "models": reg_status["aliases"],
+        "model_registry": reg_status,
         "sqlite_journal_mode": wal,
         "mode": modes.current_mode(),
         "tools_registered": len(tools_schema.TOOLS),
