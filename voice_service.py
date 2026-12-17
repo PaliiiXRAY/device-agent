@@ -6,6 +6,7 @@ Tech: sounddevice+numpy for capture, Silero VAD + openWakeWord/faster-whisper
 for 100% local pre-wake gating, Groq STT (post-wake/follow-up only) via
 model_registry, edge-tts (pygame/playsound3) with pyttsx3 fallback."""
 
+import inspect
 import os
 import queue
 import threading
@@ -536,6 +537,7 @@ def speak(text: str):
 
 
 _remote_stt_lock = threading.Lock()
+_remote_stt_exec_lock = threading.Lock()
 _remote_stt_loop = None
 
 
@@ -629,7 +631,16 @@ def transcribe_wav_bytes(wav_bytes: bytes) -> str:
             _remote_stt_loop = VoiceLoop()
         loop = _remote_stt_loop
 
-    raw_text, _ = loop._stt(arr)
+    with _remote_stt_exec_lock:
+        stt_fn = loop._stt
+        try:
+            accepts_use_cache = "use_cache" in inspect.signature(stt_fn).parameters
+        except (TypeError, ValueError):
+            accepts_use_cache = False
+        if accepts_use_cache:
+            raw_text, _ = stt_fn(arr, use_cache=False)
+        else:
+            raw_text, _ = stt_fn(arr)
     return _structuralize_transcript(raw_text)
 
 
@@ -761,6 +772,7 @@ class VoiceLoop(threading.Thread):
         self._using_stream = False
         self._barge_in_started = False
         self._mic_dirty = threading.Event()
+        self._stt_lock = threading.RLock()
         self._last_local_stt: tuple[tuple[int, float, float] | None, str, dict] | None = None
         self._last_cmd = 0.0
         self._last_ans = ""
@@ -774,10 +786,11 @@ class VoiceLoop(threading.Thread):
         return (int(arr.size), float(arr[:8].sum()), float(arr[-8:].sum()))
 
     def _consume_local_stt(self, audio) -> tuple[str, dict] | None:
-        cached = self._last_local_stt
-        if cached is None:
-            return None
-        self._last_local_stt = None
+        with self._stt_lock:
+            cached = self._last_local_stt
+            if cached is None:
+                return None
+            self._last_local_stt = None
         key, text, st = cached
         if key == self._audio_key(audio):
             return text, st
@@ -841,26 +854,27 @@ class VoiceLoop(threading.Thread):
 
     def _stt_local(self, cleaned_audio) -> tuple[str, dict]:
         """100% offline local STT via faster-whisper (never leaves the laptop)."""
-        if self._whisper is None:
-            from faster_whisper import WhisperModel
-            self._whisper = WhisperModel(self.model_size, device="cpu", compute_type="int8")
-        # No initial_prompt on small local models: it can be parroted literally.
-        segments, _ = self._whisper.transcribe(
-            cleaned_audio, language="en",
-            initial_prompt=None,
-            condition_on_previous_text=False,
-            vad_filter=True,
-            vad_parameters={
-                "threshold": 0.30,
-                "min_silence_duration_ms": 300,
-                "min_speech_duration_ms": 100,
-                "speech_pad_ms": 150,
-            },
-            no_speech_threshold=0.90,
-            compression_ratio_threshold=2.40,
-            log_prob_threshold=-2.0,
-        )
-        segs = list(segments)
+        with self._stt_lock:
+            if self._whisper is None:
+                from faster_whisper import WhisperModel
+                self._whisper = WhisperModel(self.model_size, device="cpu", compute_type="int8")
+            # No initial_prompt on small local models: it can be parroted literally.
+            segments, _ = self._whisper.transcribe(
+                cleaned_audio, language="en",
+                initial_prompt=None,
+                condition_on_previous_text=False,
+                vad_filter=True,
+                vad_parameters={
+                    "threshold": 0.30,
+                    "min_silence_duration_ms": 300,
+                    "min_speech_duration_ms": 100,
+                    "speech_pad_ms": 150,
+                },
+                no_speech_threshold=0.90,
+                compression_ratio_threshold=2.40,
+                log_prob_threshold=-2.0,
+            )
+            segs = list(segments)
         text = " ".join(s.text.strip() for s in segs).strip()
         durs = [max(0.05, getattr(s, "end", 0.0) - getattr(s, "start", 0.0)) for s in segs]
         tot_d = sum(durs)
@@ -879,17 +893,20 @@ class VoiceLoop(threading.Thread):
         }
         return text, stats
 
-    def _stt(self, audio) -> tuple:
+    def _stt(self, audio, use_cache: bool = True) -> tuple:
         """Transcribe post-wake/follow-up audio (Groq primary with local fallback)."""
         from audio_prep import prep_speech
         cleaned = prep_speech(audio, samplerate=16000)
         groq_res = self._stt_groq(cleaned)
         if groq_res is not None:
-            self._last_local_stt = None
+            if use_cache:
+                with self._stt_lock:
+                    self._last_local_stt = None
             return groq_res
-        cached = self._consume_local_stt(audio)
-        if cached is not None:
-            return cached
+        if use_cache:
+            cached = self._consume_local_stt(audio)
+            if cached is not None:
+                return cached
         return self._stt_local(cleaned)
 
     def _openwakeword_detect(self, audio) -> tuple[bool, str]:
@@ -946,7 +963,8 @@ class VoiceLoop(threading.Thread):
         from audio_prep import prep_speech
         cleaned_audio = prep_speech(arr, samplerate=16000)
         raw_text, st = self._stt_local(cleaned_audio)
-        self._last_local_stt = (self._audio_key(arr), raw_text, st)
+        with self._stt_lock:
+            self._last_local_stt = (self._audio_key(arr), raw_text, st)
         if not raw_text or st.get("no_speech", 0.0) > 0.90:
             return False, ""
         cleaned_text = _structuralize_transcript(raw_text, use_llm=False)

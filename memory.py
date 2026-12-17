@@ -125,9 +125,18 @@ def _init_schema(conn: sqlite3.Connection):
             device_name TEXT DEFAULT '',
             created_ts TEXT,
             expires_ts TEXT NOT NULL,
-            used INTEGER DEFAULT 0);
+            used INTEGER DEFAULT 0,
+            failed_attempts INTEGER DEFAULT 0);
     """)
     _migrate_approvals(conn)
+    _migrate_pairing_codes(conn)
+
+
+def _migrate_pairing_codes(conn: sqlite3.Connection):
+    """Safely add failed_attempts column to pre-existing pairing_codes tables."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(pairing_codes)").fetchall()}
+    if "failed_attempts" not in cols:
+        conn.execute("ALTER TABLE pairing_codes ADD COLUMN failed_attempts INTEGER DEFAULT 0")
 
 
 def _migrate_approvals(conn: sqlite3.Connection):
@@ -717,8 +726,8 @@ def create_pairing_code(code: str, device_name: str = "", ttl_seconds: float = 3
             (now_dt.isoformat(timespec="microseconds"),),
         )
         _db().execute(
-            "INSERT OR REPLACE INTO pairing_codes(code_hash, device_name, created_ts, expires_ts, used) "
-            "VALUES(?,?,?,?,0)",
+            "INSERT OR REPLACE INTO pairing_codes(code_hash, device_name, created_ts, expires_ts, used, failed_attempts) "
+            "VALUES(?,?,?,?,0,0)",
             (code_hash, clean_name, created_ts, expires_ts),
         )
         _db().commit()
@@ -758,6 +767,24 @@ def consume_pairing_code(code: str) -> dict | None:
         if cur.rowcount != 1:
             return None
         return dict(row)
+
+
+def record_pairing_code_failure(max_attempts: int = 5) -> int:
+    """Increment failed_attempts on active pairing codes and invalidate any reaching max_attempts."""
+    now_iso = datetime.now().isoformat(timespec="microseconds")
+    with _lock:
+        _db().execute(
+            "UPDATE pairing_codes SET failed_attempts = COALESCE(failed_attempts, 0) + 1 "
+            "WHERE used=0 AND expires_ts > ?",
+            (now_iso,),
+        )
+        cur = _db().execute(
+            "UPDATE pairing_codes SET used=1 "
+            "WHERE used=0 AND COALESCE(failed_attempts, 0) >= ?",
+            (int(max_attempts),),
+        )
+        _db().commit()
+        return cur.rowcount
 
 
 def register_paired_device(device_id: str, raw_token: str, device_name: str = "") -> dict:

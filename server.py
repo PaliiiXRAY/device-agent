@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import binascii
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -144,10 +145,15 @@ def _extract_token(request: Request) -> str | None:
 @app.middleware("http")
 async def security_guard(request: Request, call_next):
     origin = request.headers.get("origin")
-    if origin and not _is_allowed_origin(origin):
-        return JSONResponse({"detail": "Forbidden origin"}, status_code=403)
-    if request.url.path != "/" and not _token_ok(_extract_token(request)):
-        return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+    is_pair_complete = (
+        request.method.upper() == "POST"
+        and request.url.path == "/mobile/pair/complete"
+    )
+    if not is_pair_complete:
+        if origin and not _is_allowed_origin(origin):
+            return JSONResponse({"detail": "Forbidden origin"}, status_code=403)
+        if request.url.path != "/" and not _token_ok(_extract_token(request)):
+            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
     return await call_next(request)
 
 # voice event buffer for the dashboard's live feed (SSE)
@@ -621,8 +627,18 @@ class PairCompleteBody(BaseModel):
     device_name: str = ""
 
 
+PAIR_IP_WINDOW_S: float = 60.0
+PAIR_MAX_FAILURES_PER_IP: int = 5
+PAIR_GLOBAL_WINDOW_S: float = 300.0
+PAIR_MAX_FAILURES_GLOBAL: int = 10
+PAIR_GLOBAL_LOCKOUT_S: float = 300.0
+PAIR_MAX_FAILURES_PER_CODE: int = 5
+
 _pair_fail_lock = threading.Lock()
 _pair_failures: dict[str, list[float]] = {}
+_pair_code_failures: dict[str, list[float]] = {}
+_global_pair_failures: list[float] = []
+_global_pair_lockout_until: float = 0.0
 _companion_lock = threading.Lock()
 _active_companion = None
 
@@ -641,26 +657,79 @@ def _build_mobile_ws_url(request: Request) -> str:
     return f"{ws_scheme}://{ws_host}/mobile/ws"
 
 
-def _check_pair_rate_limit(client_host: str) -> None:
-    now = time.monotonic()
+def _code_fail_key(code: str) -> str:
+    clean = (code or "").strip()
+    if not clean:
+        return ""
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()
+
+
+def _reset_pair_rate_limits() -> None:
+    global _global_pair_lockout_until
     with _pair_fail_lock:
-        recent = [ts for ts in _pair_failures.get(client_host, []) if now - ts < 60.0]
+        _pair_failures.clear()
+        _pair_code_failures.clear()
+        _global_pair_failures.clear()
+        _global_pair_lockout_until = 0.0
+
+
+def _check_pair_rate_limit(client_host: str, code: str = "") -> None:
+    now = time.monotonic()
+    code_key = _code_fail_key(code)
+    with _pair_fail_lock:
+        global _global_pair_failures
+        _global_pair_failures = [ts for ts in _global_pair_failures if now - ts < PAIR_GLOBAL_WINDOW_S]
+        if now < _global_pair_lockout_until:
+            raise HTTPException(
+                status_code=429,
+                detail="Pairing temporarily locked due to too many failed attempts.",
+            )
+        recent = [ts for ts in _pair_failures.get(client_host, []) if now - ts < PAIR_IP_WINDOW_S]
         _pair_failures[client_host] = recent
-        if len(recent) >= 10:
+        if len(recent) >= PAIR_MAX_FAILURES_PER_IP:
             raise HTTPException(status_code=429, detail="Too many failed pairing attempts.")
+        if code_key:
+            code_recent = [
+                ts for ts in _pair_code_failures.get(code_key, []) if now - ts < PAIR_GLOBAL_WINDOW_S
+            ]
+            _pair_code_failures[code_key] = code_recent
+            if len(code_recent) >= PAIR_MAX_FAILURES_PER_CODE:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many failed attempts for this pairing code.",
+                )
 
 
-def _record_pair_failure(client_host: str) -> None:
+def _record_pair_failure(client_host: str, code: str = "") -> None:
     now = time.monotonic()
+    code_key = _code_fail_key(code)
     with _pair_fail_lock:
-        recent = [ts for ts in _pair_failures.get(client_host, []) if now - ts < 60.0]
+        global _global_pair_failures, _global_pair_lockout_until
+        recent = [ts for ts in _pair_failures.get(client_host, []) if now - ts < PAIR_IP_WINDOW_S]
         recent.append(now)
         _pair_failures[client_host] = recent
 
+        _global_pair_failures = [ts for ts in _global_pair_failures if now - ts < PAIR_GLOBAL_WINDOW_S]
+        _global_pair_failures.append(now)
+        if len(_global_pair_failures) >= PAIR_MAX_FAILURES_GLOBAL:
+            _global_pair_lockout_until = max(_global_pair_lockout_until, now + PAIR_GLOBAL_LOCKOUT_S)
 
-def _clear_pair_failures(client_host: str) -> None:
+        if code_key:
+            code_recent = [
+                ts for ts in _pair_code_failures.get(code_key, []) if now - ts < PAIR_GLOBAL_WINDOW_S
+            ]
+            code_recent.append(now)
+            _pair_code_failures[code_key] = code_recent
+
+    memory.record_pairing_code_failure(max_attempts=PAIR_MAX_FAILURES_PER_CODE)
+
+
+def _clear_pair_failures(client_host: str, code: str = "") -> None:
+    code_key = _code_fail_key(code)
     with _pair_fail_lock:
         _pair_failures.pop(client_host, None)
+        if code_key:
+            _pair_code_failures.pop(code_key, None)
 
 
 @app.post("/mobile/pair/start")
@@ -693,12 +762,15 @@ def mobile_pair_complete(request: Request, body: PairCompleteBody):
     client_host = request.client.host if request.client else ""
     if not _is_allowed_mobile_ip(client_host):
         raise HTTPException(status_code=403, detail="Forbidden client IP")
-    _check_pair_rate_limit(client_host)
+    origin = request.headers.get("origin")
+    if origin is not None and not _is_allowed_mobile_origin(origin):
+        raise HTTPException(status_code=403, detail="Forbidden origin")
+    _check_pair_rate_limit(client_host, body.code)
     consumed = memory.consume_pairing_code(body.code)
     if consumed is None:
-        _record_pair_failure(client_host)
+        _record_pair_failure(client_host, body.code)
         raise HTTPException(status_code=401, detail="Invalid or expired pairing code.")
-    _clear_pair_failures(client_host)
+    _clear_pair_failures(client_host, body.code)
     device_id = (body.device_id or "").strip() or f"android-{secrets.token_hex(6)}"
     device_name = (body.device_name or consumed.get("device_name") or "Android Companion").strip()
     raw_token = secrets.token_urlsafe(32)
@@ -721,20 +793,14 @@ def _extract_ws_bearer(ws: WebSocket) -> str | None:
 
 
 def _authenticate_mobile_ws(ws: WebSocket) -> dict | None:
-    api_key_hdr = ws.headers.get("x-api-key") or ws.query_params.get("api_token")
-    dev_hdr = ws.headers.get("x-device-token") or ws.query_params.get("device_token")
-    bearer = _extract_ws_bearer(ws)
-    q_token = ws.query_params.get("token")
-    dev_id = ws.headers.get("x-device-id") or ws.query_params.get("device_id")
+    api_key_hdr = (ws.headers.get("x-api-key") or ws.query_params.get("api_token") or "").strip() or None
+    dev_hdr = (ws.headers.get("x-device-token") or ws.query_params.get("device_token") or "").strip() or None
+    bearer = (_extract_ws_bearer(ws) or "").strip() or None
+    q_token = (ws.query_params.get("token") or "").strip() or None
+    dev_id = (ws.headers.get("x-device-id") or ws.query_params.get("device_id") or "").strip() or None
 
-    if (getattr(config, "API_TOKEN", "") or "").strip():
-        if api_key_hdr:
-            if not _token_ok(api_key_hdr):
-                return None
-        elif dev_hdr:
-            if not _token_ok(bearer or q_token):
-                return None
-        else:
+    if api_key_hdr and (getattr(config, "API_TOKEN", "") or "").strip():
+        if not _token_ok(api_key_hdr):
             return None
 
     dev_token = dev_hdr or bearer or q_token
@@ -755,6 +821,10 @@ class _CompanionSession:
         self._pending_lock = threading.Lock()
         self._pending: dict[str, dict] = {}
         self.bg_tasks: set[asyncio.Task] = set()
+        self._recv_task: asyncio.Task | None = None
+        self._close_task: asyncio.Task | None = None
+        self._ws_closed = False
+        self._close_lock = threading.Lock()
         self.bridge = mobile_controller.CompanionBridge(
             self,
             device_id=self.device_id,
@@ -766,6 +836,73 @@ class _CompanionSession:
     def is_connected(self) -> bool:
         return self.connected
 
+    def set_recv_task(self, task: asyncio.Task | None) -> None:
+        with self._close_lock:
+            self._recv_task = task
+            should_cancel = not self.connected and task is not None and not task.done()
+        if should_cancel:
+            task.cancel()
+
+    def clear_recv_task(self, task: asyncio.Task | None) -> None:
+        with self._close_lock:
+            if self._recv_task is task:
+                self._recv_task = None
+
+    def mark_ws_closed(self) -> None:
+        with self._close_lock:
+            self._ws_closed = True
+
+    async def async_close_ws(self, code: int = 1000, reason: str = "") -> None:
+        with self._close_lock:
+            if self._ws_closed:
+                return
+            self._ws_closed = True
+        try:
+            if reason:
+                await self.ws.close(code=code, reason=reason)
+            else:
+                await self.ws.close(code=code)
+        except Exception:
+            pass
+
+    async def wait_ws_closed(self) -> None:
+        with self._close_lock:
+            close_task = self._close_task
+        if close_task is not None:
+            try:
+                await close_task
+            except Exception:
+                pass
+
+    def _cancel_tasks_on_loop(
+        self,
+        recv_task: asyncio.Task | None,
+        bg_tasks: list[asyncio.Task],
+        schedule_ws_close: bool,
+        code: int,
+        reason: str,
+    ) -> None:
+        if recv_task is not None and not recv_task.done():
+            try:
+                recv_task.cancel()
+            except Exception:
+                pass
+        for task in bg_tasks:
+            try:
+                task.cancel()
+            except Exception:
+                pass
+        if schedule_ws_close:
+            with self._close_lock:
+                already_done = self._ws_closed or self._close_task is not None
+                if not already_done:
+                    try:
+                        self._close_task = self.loop.create_task(
+                            self.async_close_ws(code=code, reason=reason)
+                        )
+                    except Exception:
+                        pass
+
     async def async_send_envelope(self, envelope: dict) -> None:
         async with self.send_lock:
             if not self.connected:
@@ -776,9 +913,18 @@ class _CompanionSession:
         if not self.connected:
             return
         try:
-            asyncio.run_coroutine_threadsafe(self.async_send_envelope(envelope), self.loop)
+            asyncio.run_coroutine_threadsafe(_safe_mobile_send(self, envelope), self.loop)
         except Exception:
             pass
+
+    def _dispatch_envelope_sync(self, payload_env: dict, timeout: float) -> None:
+        fut = asyncio.run_coroutine_threadsafe(self.async_send_envelope(payload_env), self.loop)
+        try:
+            fut.result(timeout=float(timeout))
+        except (WebSocketDisconnect, RuntimeError) as exc:
+            self.mark_ws_closed()
+            self.close()
+            raise mobile_controller.ADBError("Companion WebSocket disconnected.") from exc
 
     def send_envelope(
         self,
@@ -795,8 +941,7 @@ class _CompanionSession:
         if not expect_ack:
             if tok is not None:
                 tok.throw_if_cancelled()
-            fut = asyncio.run_coroutine_threadsafe(self.async_send_envelope(payload_env), self.loop)
-            fut.result(timeout=float(timeout))
+            self._dispatch_envelope_sync(payload_env, float(timeout))
             return {"id": req_id, "type": "ack", "payload": {"ok": True}}
 
         for _attempt in range(int(retries) + 1):
@@ -809,10 +954,7 @@ class _CompanionSession:
             with self._pending_lock:
                 self._pending[req_id] = slot
             try:
-                fut = asyncio.run_coroutine_threadsafe(
-                    self.async_send_envelope(payload_env), self.loop
-                )
-                fut.result(timeout=min(float(timeout), 5.0))
+                self._dispatch_envelope_sync(payload_env, min(float(timeout), 5.0))
                 deadline = time.monotonic() + float(timeout)
                 while not ev.is_set():
                     if tok is not None and tok.is_cancelled:
@@ -852,8 +994,12 @@ class _CompanionSession:
             slot["event"].set()
             return True
 
-    def close(self) -> None:
-        self.connected = False
+    def close(self, code: int = 1000, reason: str = "") -> None:
+        with self._close_lock:
+            self.connected = False
+            recv_task = self._recv_task
+            bg_tasks = list(self.bg_tasks)
+            schedule_ws_close = not self._ws_closed and self._close_task is None
         with self._pending_lock:
             slots = list(self._pending.values())
             self._pending.clear()
@@ -865,9 +1011,19 @@ class _CompanionSession:
                     "payload": {"error": "disconnected", "message": "Companion WebSocket disconnected."},
                 }
             slot["event"].set()
-        for task in list(self.bg_tasks):
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is self.loop:
+            self._cancel_tasks_on_loop(recv_task, bg_tasks, schedule_ws_close, code, reason)
+        elif not self.loop.is_closed():
             try:
-                task.cancel()
+                self.loop.call_soon_threadsafe(
+                    self._cancel_tasks_on_loop, recv_task, bg_tasks, schedule_ws_close, code, reason
+                )
             except Exception:
                 pass
 
@@ -893,11 +1049,16 @@ def _handle_notify_stream(session: _CompanionSession, payload: dict) -> int:
     return len(raw_list)
 
 
-async def _safe_mobile_send(session: _CompanionSession, envelope: dict) -> None:
+async def _safe_mobile_send(session: _CompanionSession, envelope: dict) -> bool:
     try:
         await session.async_send_envelope(envelope)
-    except (mobile_controller.ADBError, WebSocketDisconnect, RuntimeError):
-        pass
+        return True
+    except (WebSocketDisconnect, RuntimeError):
+        session.mark_ws_closed()
+        session.close()
+        return False
+    except mobile_controller.ADBError:
+        return False
 
 
 async def _handle_mobile_voice_audio(session: _CompanionSession, msg_id: str, payload: dict) -> None:
@@ -989,10 +1150,6 @@ async def mobile_ws(ws: WebSocket):
     with _companion_lock:
         prev = _active_companion
         _active_companion = session
-    if prev is not None and prev is not session:
-        prev.close()
-
-    mobile_controller.set_bridge(session.bridge)
 
     def _push_approval(req: dict) -> None:
         if session.connected:
@@ -1003,53 +1160,73 @@ async def mobile_ws(ws: WebSocket):
                 "ack_required": True,
             })
 
+    mobile_controller.set_bridge(session.bridge)
     permissions.set_approval_hook("companion", _push_approval)
+    if prev is not None and prev is not session:
+        prev.close(code=1000, reason="Superseded by new connection")
     memory.log_activity("companion", f"Connected {session.device_id} ({session.device_name})")
 
     try:
         while session.connected:
             timeout = max(0.02, float(MOBILE_WS_HEARTBEAT_TIMEOUT_S))
+            recv_task = asyncio.create_task(ws.receive_text())
+            session.set_recv_task(recv_task)
             try:
-                raw_text = await asyncio.wait_for(ws.receive_text(), timeout=timeout)
+                raw_text = await asyncio.wait_for(recv_task, timeout=timeout)
+            except asyncio.CancelledError:
+                if not session.connected:
+                    break
+                raise
             except asyncio.TimeoutError:
+                if not session.connected:
+                    break
                 if time.monotonic() - session.last_seen >= timeout:
                     memory.log_activity(
                         "companion",
                         f"Heartbeat timeout ({timeout}s) for {session.device_id}",
                     )
-                    try:
-                        await ws.close(code=1001, reason="Heartbeat timeout")
-                    except Exception:
-                        pass
+                    await session.async_close_ws(code=1001, reason="Heartbeat timeout")
                     break
                 continue
             except WebSocketDisconnect:
+                session.mark_ws_closed()
+                break
+            finally:
+                session.clear_recv_task(recv_task)
+
+            if not session.connected:
                 break
 
             try:
                 msg = json.loads(raw_text)
             except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                await session.async_send_envelope(
-                    _make_error_envelope("", "invalid_json", f"Malformed JSON: {exc}")
-                )
+                if not await _safe_mobile_send(
+                    session,
+                    _make_error_envelope("", "invalid_json", f"Malformed JSON: {exc}"),
+                ):
+                    break
                 continue
 
             if not isinstance(msg, dict):
-                await session.async_send_envelope(
-                    _make_error_envelope("", "invalid_envelope", "Envelope must be a JSON object.")
-                )
+                if not await _safe_mobile_send(
+                    session,
+                    _make_error_envelope("", "invalid_envelope", "Envelope must be a JSON object."),
+                ):
+                    break
                 continue
 
             msg_id = str(msg.get("id") or "")
             msg_type = msg.get("type")
             if not isinstance(msg_type, str) or msg_type not in _MOBILE_ALLOWED_MSG_TYPES:
-                await session.async_send_envelope(
+                if not await _safe_mobile_send(
+                    session,
                     _make_error_envelope(
                         msg_id,
                         "unknown_type" if isinstance(msg_type, str) else "missing_type",
                         f"Unsupported or missing message type: {msg_type!r}",
-                    )
-                )
+                    ),
+                ):
+                    break
                 continue
 
             raw_payload = msg.get("payload")
@@ -1058,9 +1235,11 @@ async def mobile_ws(ws: WebSocket):
             elif isinstance(raw_payload, dict):
                 payload = raw_payload
             else:
-                await session.async_send_envelope(
-                    _make_error_envelope(msg_id, "invalid_payload", "Envelope 'payload' must be an object.")
-                )
+                if not await _safe_mobile_send(
+                    session,
+                    _make_error_envelope(msg_id, "invalid_payload", "Envelope 'payload' must be an object."),
+                ):
+                    break
                 continue
 
             session.last_seen = time.monotonic()
@@ -1074,12 +1253,13 @@ async def mobile_ws(ws: WebSocket):
                     battery_level=payload.get("battery_level"),
                     locked=payload.get("locked"),
                 )
-                await session.async_send_envelope({
+                if not await _safe_mobile_send(session, {
                     "id": msg_id,
                     "type": "pong",
                     "payload": {"ts": time.time()},
                     "ack_required": False,
-                })
+                }):
+                    break
             elif msg_type == "pong":
                 session.bridge.update_state(
                     battery_level=payload.get("battery_level"),
@@ -1088,12 +1268,13 @@ async def mobile_ws(ws: WebSocket):
             elif msg_type == "notify_stream":
                 count = _handle_notify_stream(session, payload)
                 if ack_req:
-                    await session.async_send_envelope({
+                    if not await _safe_mobile_send(session, {
                         "id": msg_id,
                         "type": "ack",
                         "payload": {"ok": True, "count": count},
                         "ack_required": False,
-                    })
+                    }):
+                        break
             elif msg_type == "approval_response":
                 decision = str(payload.get("decision") or payload.get("status") or "").strip().lower()
                 try:
@@ -1101,22 +1282,25 @@ async def mobile_ws(ws: WebSocket):
                 except (TypeError, ValueError):
                     aid = -1
                 if aid <= 0 or decision not in ("approved", "denied"):
-                    await session.async_send_envelope(
+                    if not await _safe_mobile_send(
+                        session,
                         _make_error_envelope(
                             msg_id,
                             "invalid_approval_response",
                             "approval_response requires valid approval_id and decision (approved|denied).",
-                        )
-                    )
+                        ),
+                    ):
+                        break
                     continue
                 ok = memory.resolve_approval(aid, decision)
                 if ack_req:
-                    await session.async_send_envelope({
+                    if not await _safe_mobile_send(session, {
                         "id": msg_id,
                         "type": "ack",
                         "payload": {"ok": ok, "approval_id": aid, "decision": decision},
                         "ack_required": False,
-                    })
+                    }):
+                        break
             elif msg_type == "voice_audio":
                 task = asyncio.create_task(_handle_mobile_voice_audio(session, msg_id, payload))
                 session.bg_tasks.add(task)
@@ -1131,3 +1315,7 @@ async def mobile_ws(ws: WebSocket):
             permissions.clear_approval_hook("companion")
         mobile_controller.restore_adb_bridge(expected_bridge=session.bridge)
         memory.log_activity("companion", f"Disconnected {session.device_id}")
+        try:
+            await session.wait_ws_closed()
+        except BaseException:
+            pass

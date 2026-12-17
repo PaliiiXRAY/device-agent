@@ -5,12 +5,15 @@ import base64
 import hashlib
 import io
 import json
+import sys
 import threading
 import time
+import types
 import wave
 
 import numpy as np
 import pytest
+from fastapi import WebSocket, WebSocketDisconnect
 from fastapi.testclient import TestClient
 
 import agent_brain
@@ -34,6 +37,10 @@ def _isolate_mobile_ws_state(monkeypatch):
     monkeypatch.setattr(config, "PHONE_PIN", "")
     # Restore event_bus phone_notifications safely
     orig_notifs = list(event_bus.STATE.get("phone_notifications") or [])
+    if hasattr(server, "_reset_pair_rate_limits"):
+        server._reset_pair_rate_limits()
+    else:
+        server._pair_failures.clear()
     yield
     mobile_controller._bridge = orig_bridge
     mobile_controller._adb_bridge = orig_adb
@@ -41,6 +48,10 @@ def _isolate_mobile_ws_state(monkeypatch):
         event_bus.STATE["phone_notifications"] = orig_notifs
     if hasattr(permissions, "clear_approval_hook"):
         permissions.clear_approval_hook("companion")
+    if hasattr(server, "_reset_pair_rate_limits"):
+        server._reset_pair_rate_limits()
+    else:
+        server._pair_failures.clear()
 
 
 def _make_wav_b64(duration_s: float = 0.25, sr: int = 16000) -> str:
@@ -664,4 +675,303 @@ def test_voice_wav_decoding_and_tts_fallback_helpers(monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", _fail_edge_tts)
     assert voice_service.synthesize_tts_mp3("Hello world") == b""
+
+
+def test_non_loopback_qr_pairing_and_device_token_ws_auth(monkeypatch):
+    monkeypatch.setattr(config, "SERVER_HOST", "0.0.0.0")
+    monkeypatch.setattr(config, "API_TOKEN", "master-secret")
+
+    laptop_client = TestClient(server.app, client=("127.0.0.1", 51000))
+    lan_client = TestClient(server.app, client=("192.168.1.42", 51001))
+    public_client = TestClient(server.app, client=("8.8.8.8", 51002))
+
+    # 1. /mobile/pair/start MUST still require master API_TOKEN
+    r_unauth_start = laptop_client.post("/mobile/pair/start", json={"device_name": "Pixel 9"})
+    assert r_unauth_start.status_code == 401
+
+    r_start = laptop_client.post(
+        "/mobile/pair/start",
+        json={"device_name": "Pixel 9"},
+        headers={"X-API-Key": "master-secret"},
+    )
+    assert r_start.status_code == 200, r_start.text
+    qr = json.loads(r_start.json()["qr_payload"])
+    assert "master-secret" not in r_start.json()["qr_payload"]
+    code = qr["code"]
+
+    # 2. Disallowed IP or Origin on /mobile/pair/complete must still be rejected (403)
+    assert public_client.post(
+        "/mobile/pair/complete",
+        json={"code": code, "device_name": "Attacker"},
+    ).status_code == 403
+    assert lan_client.post(
+        "/mobile/pair/complete",
+        json={"code": code, "device_name": "EvilOrigin"},
+        headers={"Origin": "https://evil.example"},
+    ).status_code == 403
+
+    # 3. Phone on LAN completes pairing using ONLY the 6-digit code (no API_TOKEN)
+    r_complete = lan_client.post(
+        "/mobile/pair/complete",
+        json={"code": code, "device_name": "Pixel 9"},
+        headers={"Origin": "https://laptop.tailnet.ts.net"},
+    )
+    assert r_complete.status_code == 200, r_complete.text
+    paired = r_complete.json()
+    dev_token = paired["device_token"]
+    assert dev_token
+
+    # Single-use code cannot be replayed
+    assert lan_client.post(
+        "/mobile/pair/complete",
+        json={"code": code, "device_name": "Replay"},
+    ).status_code == 401
+
+    # 4. Paired device connects to /mobile/ws using ONLY device_token (no API_TOKEN)
+    for ws_kwargs in (
+        {"headers": {"X-Device-Token": dev_token}},
+        {"headers": {"Authorization": f"Bearer {dev_token}"}},
+        {},
+    ):
+        url = f"/mobile/ws?token={dev_token}" if not ws_kwargs else "/mobile/ws"
+        with lan_client.websocket_connect(url, **ws_kwargs) as ws:
+            ws.send_json({"id": "p-nonloop", "type": "ping", "payload": {"battery_level": 91}})
+            pong = ws.receive_json()
+            assert pong["type"] == "pong"
+            assert pong["id"] == "p-nonloop"
+
+    # 5. Unpaired clients presenting ONLY master API_TOKEN (or wrong/revoked device token) fail
+    for bad_url, bad_headers in (
+        ("/mobile/ws", {"X-API-Key": "master-secret"}),
+        ("/mobile/ws", {"Authorization": "Bearer master-secret"}),
+        ("/mobile/ws?token=master-secret", {}),
+        ("/mobile/ws", {"X-Device-Token": "invalid-device-token"}),
+    ):
+        with pytest.raises(Exception):
+            with lan_client.websocket_connect(bad_url, headers=bad_headers):
+                pass
+
+
+def test_pair_complete_bruteforce_lockout_global_per_code_and_per_ip(monkeypatch):
+    monkeypatch.setattr(config, "SERVER_HOST", "0.0.0.0")
+    monkeypatch.setattr(config, "API_TOKEN", "master-secret")
+
+    laptop_client = TestClient(server.app, client=("127.0.0.1", 52000))
+    start_res = laptop_client.post(
+        "/mobile/pair/start",
+        json={"device_name": "TargetPhone"},
+        headers={"X-API-Key": "master-secret"},
+    )
+    assert start_res.status_code == 200
+    valid_code_1 = start_res.json()["code"]
+
+    # Cross-IP brute force across 5 distinct LAN IPs burns the active pairing code
+    for i in range(5):
+        c = TestClient(server.app, client=(f"192.168.1.{10 + i}", 52001 + i))
+        r = c.post("/mobile/pair/complete", json={"code": f"{100000 + i:06d}"})
+        assert r.status_code == 401
+
+    fresh_client = TestClient(server.app, client=("192.168.1.99", 52099))
+    assert fresh_client.post("/mobile/pair/complete", json={"code": valid_code_1}).status_code in (401, 429)
+
+    # Start another code and continue invalid attempts from distinct IPs until global lockout (429)
+    start_res_2 = laptop_client.post(
+        "/mobile/pair/start",
+        json={"device_name": "TargetPhone2"},
+        headers={"X-API-Key": "master-secret"},
+    )
+    assert start_res_2.status_code == 200
+    valid_code_2 = start_res_2.json()["code"]
+
+    saw_global_lockout = False
+    for i in range(5, 15):
+        c = TestClient(server.app, client=(f"192.168.1.{10 + i}", 52100 + i))
+        r = c.post("/mobile/pair/complete", json={"code": f"{200000 + i:06d}"})
+        if r.status_code == 429:
+            saw_global_lockout = True
+            break
+        assert r.status_code == 401
+    assert saw_global_lockout is True
+
+    # During global lockout, even a fresh LAN IP with the valid code is blocked (429)
+    assert fresh_client.post("/mobile/pair/complete", json={"code": valid_code_2}).status_code == 429
+
+    # Reset and verify per-IP lockout
+    server._reset_pair_rate_limits()
+    ip_client = TestClient(server.app, client=("10.0.0.25", 52200))
+    got_ip_429 = False
+    for i in range(12):
+        r = ip_client.post("/mobile/pair/complete", json={"code": f"{300000 + i:06d}"})
+        if r.status_code == 429:
+            got_ip_429 = True
+            break
+    assert got_ip_429 is True
+
+    # Reset and verify per-code lockout across distinct IPs guessing the same invalid code
+    server._reset_pair_rate_limits()
+    got_code_429 = False
+    for i in range(12):
+        c = TestClient(server.app, client=(f"172.16.0.{10 + i}", 52300 + i))
+        r = c.post("/mobile/pair/complete", json={"code": "555555"})
+        if r.status_code == 429:
+            got_code_429 = True
+            break
+    assert got_code_429 is True
+
+
+def test_reconnect_supersedes_open_session_immediately_and_mid_send_disconnect_is_safe(monkeypatch):
+    monkeypatch.setattr(server, "MOBILE_WS_HEARTBEAT_TIMEOUT_S", 15.0)
+    monkeypatch.setattr(config, "API_TOKEN", "master-secret")
+
+    client = TestClient(server.app)
+    p1 = _pair_device(client, api_token="master-secret", device_name="Phone1")
+    p2 = _pair_device(client, api_token="master-secret", device_name="Phone2")
+
+    # 1. Reconnect superseding an open session closes the superseded socket immediately (<< 15s)
+    with client.websocket_connect("/mobile/ws", headers={"X-Device-Token": p1["device_token"]}) as ws1:
+        ws1.send_json({"id": "p1", "type": "ping", "payload": {}})
+        assert ws1.receive_json()["type"] == "pong"
+        session1 = server._active_companion
+        assert session1 is not None and session1.connected is True
+
+        with client.websocket_connect("/mobile/ws", headers={"X-Device-Token": p2["device_token"]}) as ws2:
+            ws2.send_json({"id": "p2", "type": "ping", "payload": {}})
+            assert ws2.receive_json()["type"] == "pong"
+            session2 = server._active_companion
+            assert session2 is not None and session2 is not session1
+            assert session1.connected is False
+            assert mobile_controller.get_bridge() is session2.bridge
+
+            # Superseded socket must close promptly instead of blocking 15s in receive_text()
+            t0 = time.perf_counter()
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws1.receive_json()
+            elapsed = time.perf_counter() - t0
+            assert elapsed < 1.0
+            assert exc_info.value.code == 1000
+
+            # New session remains healthy
+            ws2.send_json({"id": "p2b", "type": "ping", "payload": {}})
+            assert ws2.receive_json()["id"] == "p2b"
+
+    assert isinstance(mobile_controller.get_bridge(), mobile_controller.AdbBridge)
+
+    # 2. Mid-send disconnect (WebSocketDisconnect / RuntimeError / ADBError) breaks cleanly without crashing
+    scenarios = [
+        (lambda: WebSocketDisconnect(code=1006), {"id": "boom-ping", "type": "ping", "payload": {}}),
+        (lambda: RuntimeError("Cannot call 'send' once a close message has been sent."), "not-json{{{"),
+        (
+            lambda: mobile_controller.ADBError("disconnected mid-send"),
+            {"id": "boom-notif", "type": "notify_stream", "payload": {"app": "SMS", "text": "Hi"}, "ack_required": True},
+        ),
+    ]
+    for exc_factory, outbound in scenarios:
+        orig_send_text = WebSocket.send_text
+
+        async def _boom_send(self, data: str):
+            raise exc_factory()
+
+        monkeypatch.setattr(WebSocket, "send_text", _boom_send)
+        with client.websocket_connect("/mobile/ws", headers={"X-Device-Token": p2["device_token"]}) as ws_err:
+            if isinstance(outbound, str):
+                ws_err.send_text(outbound)
+            else:
+                ws_err.send_json(outbound)
+            deadline = time.time() + 1.0
+            while time.time() < deadline and server._active_companion is not None:
+                time.sleep(0.01)
+            assert server._active_companion is None
+            assert isinstance(mobile_controller.get_bridge(), mobile_controller.AdbBridge)
+        monkeypatch.setattr(WebSocket, "send_text", orig_send_text)
+        assert isinstance(mobile_controller.get_bridge(), mobile_controller.AdbBridge)
+
+
+def test_transcribe_wav_bytes_concurrent_thread_safety(monkeypatch):
+    import voice_service
+
+    monkeypatch.setattr(config, "GROQ_API_KEY", "")
+    monkeypatch.setattr(voice_service, "_remote_stt_loop", None)
+
+    init_lock = threading.Lock()
+    state = {"init_count": 0, "active": 0, "max_active": 0}
+
+    class _FakeSegment:
+        def __init__(self, text: str):
+            self.text = text
+            self.start = 0.0
+            self.end = 0.2
+            self.no_speech_prob = 0.05
+            self.avg_logprob = -0.1
+            self.compression_ratio = 1.0
+
+    class _FakeWhisperModel:
+        def __init__(self, *args, **kwargs):
+            with init_lock:
+                state["init_count"] += 1
+            time.sleep(0.02)
+
+        def transcribe(self, *args, **kwargs):
+            with init_lock:
+                state["active"] += 1
+                state["max_active"] = max(state["max_active"], state["active"])
+            try:
+                time.sleep(0.02)
+                return [_FakeSegment("check battery")], {}
+            finally:
+                with init_lock:
+                    state["active"] -= 1
+
+    fake_fw = types.SimpleNamespace(WhisperModel=_FakeWhisperModel)
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+
+    wav_bytes = base64.b64decode(_make_wav_b64(duration_s=0.25))
+    n_threads = 6
+    barrier = threading.Barrier(n_threads)
+    results: list[str] = []
+    errors: list[BaseException] = []
+    res_lock = threading.Lock()
+
+    def _worker():
+        try:
+            barrier.wait(timeout=5.0)
+            out = voice_service.transcribe_wav_bytes(wav_bytes)
+            with res_lock:
+                results.append(out)
+        except BaseException as exc:
+            with res_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(n_threads)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=10.0)
+
+    assert errors == []
+    assert results == ["check battery"] * n_threads
+    assert state["init_count"] == 1
+    assert state["max_active"] == 1
+    assert voice_service._remote_stt_loop._last_local_stt is None
+
+    # Pre-existing _last_local_stt cache from local wake must not be clobbered by concurrent remote calls
+    sentinel = ((123, 0.5, 0.5), "hey aarvi", {"backend": "local/small"})
+    voice_service._remote_stt_loop._last_local_stt = sentinel
+    barrier2 = threading.Barrier(n_threads)
+    results2: list[str] = []
+
+    def _worker2():
+        barrier2.wait(timeout=5.0)
+        out = voice_service.transcribe_wav_bytes(wav_bytes)
+        with res_lock:
+            results2.append(out)
+
+    threads2 = [threading.Thread(target=_worker2) for _ in range(n_threads)]
+    for th in threads2:
+        th.start()
+    for th in threads2:
+        th.join(timeout=10.0)
+
+    assert results2 == ["check battery"] * n_threads
+    assert voice_service._remote_stt_loop._last_local_stt == sentinel
+
 
