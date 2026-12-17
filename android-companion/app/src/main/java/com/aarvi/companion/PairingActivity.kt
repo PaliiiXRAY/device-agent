@@ -2,8 +2,10 @@ package com.aarvi.companion
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Button
 import android.widget.EditText
@@ -73,6 +75,10 @@ class PairingActivity : AppCompatActivity() {
             text = "Enable Accessibility Bridge"
             setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         }
+        val dozeBtn = Button(this).apply {
+            text = "Disable Battery Optimization (Doze)"
+            setOnClickListener { requestBatteryOptimizationExemption() }
+        }
 
         root.addView(statusView)
         root.addView(urlInput)
@@ -81,11 +87,33 @@ class PairingActivity : AppCompatActivity() {
         root.addView(permBtn)
         root.addView(notifBtn)
         root.addView(accBtn)
+        root.addView(dozeBtn)
 
         setContentView(ScrollView(this).apply { addView(root) })
 
         if (store.loadPairing() != null) {
             AarviBridgeService.start(this)
+        }
+    }
+
+    private fun requestBatteryOptimizationExemption() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            statusView.text = "Battery optimization exemption not needed below Android 6."
+            return
+        }
+        val pm = getSystemService(PowerManager::class.java)
+        if (pm != null && pm.isIgnoringBatteryOptimizations(packageName)) {
+            statusView.text = "Battery optimization already disabled for Aarvi Companion."
+            return
+        }
+        try {
+            val intent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName"),
+            )
+            startActivity(intent)
+        } catch (_: Exception) {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
     }
 

@@ -1319,3 +1319,77 @@ async def mobile_ws(ws: WebSocket):
             await session.wait_ws_closed()
         except BaseException:
             pass
+
+
+class TokenRotateBody(BaseModel):
+    device_id: str
+    force: bool = False
+
+
+@app.post("/mobile/token/rotate")
+def rotate_mobile_token(body: TokenRotateBody, request: Request):
+    """Rotate a paired companion device token, pushing over active /mobile/ws first."""
+    client_host = request.client.host if request.client else ""
+    if not _is_allowed_mobile_ip(client_host):
+        return JSONResponse(
+            {"ok": False, "detail": "Token rotation restricted to LAN/Tailscale peers."},
+            status_code=403,
+        )
+    dev_id = (body.device_id or "").strip()
+    if not dev_id:
+        return JSONResponse({"ok": False, "detail": "device_id is required."}, status_code=400)
+    active_dev = next(
+        (d for d in memory.list_paired_devices() if d.get("device_id") == dev_id and not d.get("revoked")),
+        None,
+    )
+    if active_dev is None:
+        return JSONResponse({"ok": False, "detail": "Active paired device not found."}, status_code=404)
+
+    new_token = secrets.token_urlsafe(32)
+    with _companion_lock:
+        session = (
+            _active_companion
+            if (
+                _active_companion is not None
+                and _active_companion.device_id == dev_id
+                and _active_companion.connected
+            )
+            else None
+        )
+
+    pushed = False
+    if session is not None:
+        try:
+            session.send_envelope(
+                {
+                    "type": "token_rotate",
+                    "payload": {"device_id": dev_id, "device_token": new_token},
+                    "ack_required": True,
+                },
+                expect_ack=True,
+                timeout=5.0,
+                retries=0,
+            )
+            pushed = True
+        except Exception as exc:
+            if not body.force:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "detail": f"Companion token push failed ({exc}); old token kept active.",
+                    },
+                    status_code=502,
+                )
+    elif not body.force:
+        return JSONResponse(
+            {
+                "ok": False,
+                "detail": "Companion device is offline; pass force=true to rotate without push.",
+            },
+            status_code=409,
+        )
+
+    if not memory.rotate_device_token(dev_id, new_token):
+        return JSONResponse({"ok": False, "detail": "Failed to persist rotated token."}, status_code=500)
+    memory.log_activity("companion", f"Rotated token for {dev_id} (pushed={pushed})")
+    return {"ok": True, "device_id": dev_id, "device_token": new_token, "pushed": pushed}

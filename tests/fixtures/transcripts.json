@@ -1,0 +1,184 @@
+{
+  "ambient_01.wav": {
+    "sha256": "0e7ea789cc04597ccc48ef960dc39f0993fa5537f0ea2d0f60741f1057191080",
+    "vad": true,
+    "snr": 163.67,
+    "transcript": "Are we going out tonight?",
+    "stats": {
+      "no_speech": 0.005825296510010958,
+      "logprob": -0.2665286064147949,
+      "comp": 0.7575757575757576,
+      "speech_s": 2.0,
+      "backend": "local/small"
+    }
+  },
+  "ambient_02.wav": {
+    "sha256": "9dc76923cf8e17a7a4247dabc90b0f0631fb06c4078c435f71b6a09e8d80e17d",
+    "vad": true,
+    "snr": 164.23,
+    "transcript": "Let us drive the RV home.",
+    "stats": {
+      "no_speech": 0.0034269571769982576,
+      "logprob": -0.23471855521202087,
+      "comp": 0.7575757575757576,
+      "speech_s": 2.0,
+      "backend": "local/small"
+    }
+  },
+  "ambient_03.wav": {
+    "sha256": "7221fd4e2270569d180433cf0e8d49cd7d1eb5ab8cb332e96c24760cbbd4d8b8",
+    "vad": true,
+    "snr": 162.73,
+    "transcript": "The weather looks nice today.",
+    "stats": {
+      "no_speech": 0.003301701508462429,
+      "logprob": -0.33489669693840873,
+      "comp": 0.7837837837837838,
+      "speech_s": 1.44,
+      "backend": "local/small"
+    }
+  },
+  "ambient_04.wav": {
+    "sha256": "162c91ec2d67a0e73590d8fb29221d7066a8cbda77b180e387722b5f63ab0509",
+    "vad": false,
+    "snr": 0.85,
+    "transcript": "",
+    "stats": {
+      "no_speech": 1.0,
+      "logprob": -9.0,
+      "comp": 1.0,
+      "speech_s": 0.0,
+      "backend": "local/small"
+    }
+  },
+  "wake_01.wav": {
+    "sha256": "eb4893af92d79ce3bc713fa16a73d6085660c956f4240bb4d41b027fa57d1389",
+    "vad": true,
+    "snr": 161.37,
+    "transcript": "Hey Harvey!",
+    "stats": {
+      "no_speech": 0.027948351576924324,
+      "logprob": -0.7102847099304199,
+      "comp": 0.5789473684210527,
+      "speech_s": 2.0,
+      "backend": "local/small"
+    }
+  },
+  "wake_02.wav": {
+    "sha256": "bf022ee8dfc82e0e75ab8c7bbf940d063b1368fcd3139a2478af48eee033609b",
+    "vad": true,
+    "snr": 163.79,
+    "transcript": "Come on Harvey, open crow.",
+    "stats": {
+      "no_speech": 0.014676401391625404,
+      "logprob": -0.4317153811454773,
+      "comp": 0.7647058823529411,
+      "speech_s": 2.05,
+      "backend": "local/small"
+    }
+  },
+  "wake_03.wav": {
+    "sha256": "d1a814b5990f81c8e08ed9c6bc786293b9704040e6f9998f23086a41bce0e164",
+    "vad": true,
+    "snr": 163.21,
+    "transcript": "Hey Harvey, what time is it?",
+    "stats": {
+      "no_speech": 0.0015582357300445437,
+      "logprob": -0.2090979435227134,
+      "comp": 0.7777777777777778,
+      "speech_s": 2.0,
+      "backend": "local/small"
+    }
+  },
+  "wake_04.wav": {
+    "sha256": "5ff7ff84720d8aa2fdc1fa7423282a2ea9ff7159f6a4512b003dbe54796cf466",
+    "vad": true,
+    "snr": 163.13,
+    "transcript": "Harvey, Open Crow.",
+    "stats": {
+      "no_speech": 0.04274820536375046,
+      "logprob": -0.749776266515255,
+      "comp": 0.6923076923076923,
+      "speech_s": 1.69,
+      "backend": "local/small"
+    }
+  },
+  "wake_05.wav": {
+    "sha256": "33d9f1f5183ea5e1f305dd80373c156f34e43c01331f65f3404bb02c6b9f36bd",
+    "vad": true,
+    "snr": 163.1,
+    "transcript": "OK Harvey, check tasks.",
+    "stats": {
+      "no_speech": 0.006785571575164795,
+      "logprob": -0.5738990041944716,
+      "comp": 0.7419354838709677,
+      "speech_s": 2.09,
+      "backend": "local/small"
+    }
+  },
+  "wake_06.wav": {
+    "sha256": "6f93e313f94de0098fd51b95b23b423703793fee3a89fb7c65aa6f530f019312",
+    "vad": true,
+    "snr": 163.79,
+    "transcript": "Hey Harvey, set volume to 40.",
+    "stats": {
+      "no_speech": 0.005180239211767912,
+      "logprob": -0.46150527217171416,
+      "comp": 0.7837837837837838,
+      "speech_s": 2.56,
+      "backend": "local/small"
+    }
+  },
+  "wake_07.wav": {
+    "sha256": "c340b6fe2ac2a015ebc1a36fdd520f2f5b24880a33ae508e4e9a02c49320649e",
+    "vad": true,
+    "snr": 164.2,
+    "transcript": "Come on Harvey, check on red emails.",
+    "stats": {
+      "no_speech": 0.008088898845016956,
+      "logprob": -0.36172516644001007,
+      "comp": 0.8571428571428571,
+      "speech_s": 2.61,
+      "backend": "local/small"
+    }
+  },
+  "wake_08.wav": {
+    "sha256": "1dfb3cbfa7083a757656c5b90809f346b2e48fdf5b8288b36f12e3a2ca2c8ee5",
+    "vad": true,
+    "snr": 161.87,
+    "transcript": "Hey Harvey, stop.",
+    "stats": {
+      "no_speech": 0.004325684625655413,
+      "logprob": -0.4581408053636551,
+      "comp": 0.68,
+      "speech_s": 2.05,
+      "backend": "local/small"
+    }
+  },
+  "wake_09.wav": {
+    "sha256": "7e87e3889581e1e7000df9a927b73ade5019dd5f7d5ebc66c3874fdceafd298b",
+    "vad": true,
+    "snr": 163.32,
+    "transcript": "Harvey, remind me at 8 p.m.",
+    "stats": {
+      "no_speech": 0.01707923226058483,
+      "logprob": -0.35334590765146107,
+      "comp": 0.7714285714285715,
+      "speech_s": 2.08,
+      "backend": "local/small"
+    }
+  },
+  "wake_10.wav": {
+    "sha256": "a71ff903810d8d9d2632df22fab9a7a3549ffee0683291a104d7441632723412",
+    "vad": true,
+    "snr": 163.56,
+    "transcript": "OK Harvey, List Reminders",
+    "stats": {
+      "no_speech": 0.01007833331823349,
+      "logprob": -0.41283016204833983,
+      "comp": 0.7575757575757576,
+      "speech_s": 2.3,
+      "backend": "local/small"
+    }
+  }
+}

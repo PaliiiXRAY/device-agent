@@ -362,6 +362,7 @@ def _strip_think(text: str) -> str:
 
 def _fast_path(user_command: str) -> str | None:
     """Handle instant deterministic intents in 0 tokens / 0 LLM latency."""
+    import re
     low = " ".join((user_command or "").lower().strip(" .!?").split())
     if low in ("stop", "cancel", "shut up", "stop it", "cancel that"):
         import cancellation
@@ -380,6 +381,17 @@ def _fast_path(user_command: str) -> str | None:
         import permissions
         ok, msg = permissions.resolve_latest_pending("denied")
         return msg if ok else None
+    if low in ("mute", "mute volume", "mute audio", "mute sound"):
+        import desktop_controller
+        return desktop_controller.set_volume(mute=True)
+    if low in ("unmute", "unmute volume", "unmute audio", "unmute sound"):
+        import desktop_controller
+        return desktop_controller.set_volume(mute=False)
+    vol_m = re.fullmatch(r"(?:set\s+)?volume(?:\s+to)?\s+(\d{1,3})%?", low)
+    if vol_m:
+        import desktop_controller
+        pct = max(0, min(100, int(vol_m.group(1))))
+        return desktop_controller.set_volume(level=pct)
     if low in ("what time is it", "what's the time", "whats the time",
                "current time", "tell me the time", "time"):
         return datetime.now().strftime("It is %I:%M %p (%A, %d %B %Y).")

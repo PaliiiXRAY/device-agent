@@ -688,8 +688,12 @@ def _structuralize_transcript(raw_text: str, use_llm: bool | None = None) -> str
             f"hey {name}",
         ),
         (
-            r"\b(?:hey|ok|okay)\s+(?:harvey|avi|arvi|arvie|aarvie|aarbi|arbi|aavi|alvi|ravi)\b",
+            r"\b(?:hey|ok|okay)[\s,]+(?:harvey|avi|arvi|arvie|aarvie|aarbi|arbi|aavi|alvi|ravi)\b",
             f"hey {name}",
+        ),
+        (
+            r"\bcome\s+on[\s,]+(?:harvey|avi|arvi|arvie|aarvie|aarbi|arbi|aavi|alvi|ravi)\b",
+            f"come on {name}",
         ),
         (r"\b(?:vice[\s-]+agent|device\s+aging)\b", "device agent"),
         (r"\b(?:you\s+tube)\b", "youtube"),

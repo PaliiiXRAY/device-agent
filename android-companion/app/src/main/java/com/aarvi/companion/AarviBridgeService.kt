@@ -188,9 +188,26 @@ class AarviBridgeService : Service(), TextToSpeech.OnInitListener {
             "contact_sync" -> handleContactSync(env)
             "approval_request" -> handleApprovalRequest(env)
             "voice_reply" -> handleVoiceReply(env)
+            "token_rotate" -> handleTokenRotate(env)
             else -> if (env.ackRequired) {
                 sendError(env.id, "unsupported_type", "Unsupported command: ${env.type}")
             }
+        }
+    }
+
+    private fun handleTokenRotate(env: WsEnvelope) {
+        val targetId = env.payload["device_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val newToken = env.payload["device_token"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val current = TokenStore(this).loadPairing()
+        if (newToken.isBlank() || (targetId.isNotBlank() && current != null && targetId != current.deviceId)) {
+            if (env.ackRequired) {
+                sendError(env.id, "invalid_token_rotate", "Invalid token rotation payload.")
+            }
+            return
+        }
+        TokenStore(this).updateToken(newToken)
+        if (env.ackRequired) {
+            sendAck(env.id, buildJsonObject { put("ok", JsonPrimitive(true)) })
         }
     }
 
