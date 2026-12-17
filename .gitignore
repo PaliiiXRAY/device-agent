@@ -8,4 +8,5 @@ data/
 desktop_screen.png
 *.mp3
 *.wav
+!tests/fixtures/*.wav
 .worktrees/
