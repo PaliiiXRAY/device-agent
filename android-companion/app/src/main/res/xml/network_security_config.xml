@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Android XML has no CIDR wildcard syntax for 192.168.0.0/16 or 100.64.0.0/10;
+         cleartext transport is permitted at OS layer only so LAN/Tailscale IPs can connect,
+         while WsProtocol.buildSafeHttpClient() + isAllowedWsUri() strictly block all non-private cleartext at runtime. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

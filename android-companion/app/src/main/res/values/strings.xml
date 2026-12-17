@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Aarvi Companion</string>
+    <string name="accessibility_service_description">Allows Aarvi to read active screen text and tap UI elements on your behalf.</string>
+    <string name="notification_listener_label">Aarvi Notification Bridge</string>
+    <string name="voice_tile_label">Ask Aarvi</string>
+</resources>

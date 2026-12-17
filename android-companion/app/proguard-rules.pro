@@ -1,0 +1,5 @@
+-keepattributes *Annotation*,InnerClasses
+-keep class com.aarvi.companion.** { *; }
+-keepclassmembers class com.aarvi.companion.** { *; }
+-dontwarn kotlinx.serialization.**
+-dontwarn okhttp3.**
