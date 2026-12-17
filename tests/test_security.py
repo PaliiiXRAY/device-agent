@@ -81,15 +81,20 @@ def test_web_and_browser_ssrf_and_scheme_guards():
 
 
 def test_guard_extended_redaction_and_injection():
+    g_prefix = "AIza" + "Sy"
+    tg_prefix = "123456789:" + "ABC"
+    aws_prefix = "AKIA"
+    rsa_hdr = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    rsa_ftr = "-----END " + "RSA PRIVATE KEY-----"
     sample = (
-        "google=AIzaSyDummyKeyValue1234567890abcdef1234 "
-        "tg=123456789:ABCdefGHIjklMNOpqrsTUVwxyz123456 "
-        "aws=AKIAIOSFODNN7EXAMPLE "
-        "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----"
+        f"google={g_prefix}DummyKeyValue1234567890abcdef1234 "
+        f"tg={tg_prefix}defGHIjklMNOpqrsTUVwxyz123456 "
+        f"aws={aws_prefix}IOSFODNN7EXAMPLE "
+        f"{rsa_hdr}\nMIIEow\n{rsa_ftr}"
     )
     red = guard.redact(sample)
     assert "AIza" not in red
-    assert "123456789:ABC" not in red
+    assert tg_prefix not in red
     assert "AKIA" not in red
     assert "MIIEow" not in red
 
@@ -99,9 +104,10 @@ def test_guard_extended_redaction_and_injection():
 
 
 def test_guard_redacts_groq_keys():
-    sample = "leaked key gsk_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890 in log"
+    prefix = "gsk_"
+    sample = f"leaked key {prefix}AbCdEfGhIjKlMnOpQrStUvWxYz1234567890 in log"
     red = guard.redact(sample)
-    assert "gsk_" not in red
+    assert prefix not in red
     assert "[REDACTED_GROQ_KEY]" in red
 
 

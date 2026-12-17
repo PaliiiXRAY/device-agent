@@ -49,6 +49,7 @@ def test_files_path_jail_blocks_traversal_system_and_secrets(tmp_path, monkeypat
 
     assert "Refused" in files._read(str(tmp_path / ".." / "secret.txt"))
     assert "Refused" in files._read(r"C:\Windows\System32\drivers\etc\hosts")
+    assert "Refused" in files._read(r"\\?\C:\Windows\System32\drivers\etc\hosts")
     assert "Refused" in files._read(r"C:\Program Files\Common Files\secret.txt")
     assert "Refused" in files._write(str(tmp_path / ".." / "pwn.txt"), "x")
     assert "Refused" in files._trash(str(tmp_path / ".." / "pwn.txt"))
@@ -56,6 +57,7 @@ def test_files_path_jail_blocks_traversal_system_and_secrets(tmp_path, monkeypat
     gsk_dummy = "gsk_" + "AbCdEfGhIjKlMnOpQrStUvWxYz123456"
     sensitive_paths = [
         tmp_path / ".env",
+        tmp_path / "subdir" / ".env" / "nested.txt",
         tmp_path / ".env.local",
         tmp_path / ".master.key",
         tmp_path / "vault.json",

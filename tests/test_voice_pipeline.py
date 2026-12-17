@@ -548,6 +548,8 @@ def test_voice_loop_vad_constants_12s_window_and_3_quiet_chunks():
 
 
 def test_post_wake_commands_with_stop_or_cancel_are_not_hijacked_when_idle(monkeypatch):
+    # Isolate offline phonetic cleanup from any live GROQ_API_KEY in .env
+    monkeypatch.setattr(config, "GROQ_API_KEY", "")
     # Real commands containing "stop" or "cancel" must dispatch when idle (not abort)
     non_abort_cases = [
         ("hey aarvi cancel my 3pm meeting", "cancel my 3pm meeting"),

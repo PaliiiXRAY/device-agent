@@ -8,14 +8,17 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.media.MediaPlayer
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.util.Base64
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -67,7 +70,17 @@ class AarviBridgeService : Service(), TextToSpeech.OnInitListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(FG_NOTIFICATION_ID, buildStatusNotification("Connecting to Aarvi..."))
+        val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(
+            this,
+            FG_NOTIFICATION_ID,
+            buildStatusNotification("Connecting to Aarvi..."),
+            fgType,
+        )
         if (running.compareAndSet(false, true)) {
             connectLoop()
             handler.postDelayed(heartbeatRunnable, 20_000L)
@@ -389,20 +402,31 @@ class AarviBridgeService : Service(), TextToSpeech.OnInitListener {
         val text = env.payload["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val mp3B64 = env.payload["tts_mp3_b64"]?.jsonPrimitive?.contentOrNull.orEmpty()
         if (mp3B64.isNotEmpty()) {
+            var tmp: File? = null
+            var mp: MediaPlayer? = null
             try {
                 val bytes = Base64.decode(mp3B64, Base64.DEFAULT)
-                val tmp = File.createTempFile("aarvi_reply_", ".mp3", cacheDir)
-                tmp.writeBytes(bytes)
-                val mp = MediaPlayer()
-                mp.setDataSource(tmp.absolutePath)
-                mp.setOnCompletionListener {
+                val out = File.createTempFile("aarvi_reply_", ".mp3", cacheDir)
+                tmp = out
+                out.writeBytes(bytes)
+                val player = MediaPlayer()
+                mp = player
+                player.setDataSource(out.absolutePath)
+                player.setOnCompletionListener {
                     it.release()
-                    tmp.delete()
+                    out.delete()
                 }
-                mp.prepare()
-                mp.start()
+                player.setOnErrorListener { failedPlayer, _, _ ->
+                    failedPlayer.release()
+                    out.delete()
+                    true
+                }
+                player.prepare()
+                player.start()
                 return
             } catch (_: Exception) {
+                mp?.release()
+                tmp?.delete()
                 // Fall back to Android TextToSpeech below
             }
         }

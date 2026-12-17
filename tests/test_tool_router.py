@@ -164,3 +164,12 @@ def test_mobile_communication_tools_not_evicted_on_underspecified_phone_query():
 
     text_sel = {t["function"]["name"] for t in tools_schema.select_tools_for_command("text Mom")}
     assert "mobile_open_sms" in text_sel
+
+
+def test_short_triggers_do_not_collide_on_substrings():
+    tools_schema.load_all_skills()
+    doc_sel = {t["function"]["name"] for t in tools_schema.select_tools_for_command("doctor appointment tomorrow")}
+    assert "files_read" not in doc_sel
+
+    dim_sel = {t["function"]["name"] for t in tools_schema.select_tools_for_command("dimension analysis report")}
+    assert "system_brightness" not in dim_sel

@@ -44,14 +44,19 @@ def _check_cancelled() -> None:
 
 
 def _norm_slash(p: Path | str) -> str:
-    return str(p).replace("\\", "/").lower()
+    norm = str(p).replace("\\", "/").lower()
+    if norm.startswith("//?/unc/"):
+        norm = "//" + norm[8:]
+    elif norm.startswith("//?/"):
+        norm = norm[4:]
+    return norm
 
 
 def _is_blocked_system_path(p: Path) -> bool:
     norm = _norm_slash(p)
     if re.match(r"^[a-z]:/windows(/|$)", norm) or norm == "/windows" or norm.startswith("/windows/"):
         return True
-    for part in p.parts:
+    for part in norm.split("/"):
         low = part.rstrip("\\/").lower()
         if low in _SYSTEM_DIR_NAMES:
             return True
@@ -59,12 +64,14 @@ def _is_blocked_system_path(p: Path) -> bool:
 
 
 def _is_sensitive_path(p: Path) -> bool:
-    for part in p.parts:
-        if part.rstrip("\\/").lower() == ".git":
+    norm = _norm_slash(p)
+    for part in norm.split("/"):
+        low = part.rstrip("\\/").lower()
+        if not low:
+            continue
+        if low == ".git" or low in _SENSITIVE_NAMES or low.startswith(".env."):
             return True
     name = p.name.lower()
-    if name in _SENSITIVE_NAMES or name.startswith(".env."):
-        return True
     if any(name.endswith(sfx) for sfx in _SENSITIVE_SUFFIXES):
         return True
     return False

@@ -574,6 +574,12 @@ def _score_tool_relevance(tool: dict, q_tokens: list[str]) -> int:
     return score
 
 
+def _keyword_matches(kw: str, low: str) -> bool:
+    if len(kw) <= 3 and " " not in kw:
+        return bool(re.search(rf"\b{re.escape(kw)}\b", low))
+    return kw in low
+
+
 def select_tools_for_command(command: str, max_tools: int = 12) -> list[dict]:
     """Return a scoped OpenAI tool schema list for `command` (<= max_tools)
     with PINNED_CORE_TOOLS emitted first so small local models stay within
@@ -585,13 +591,13 @@ def select_tools_for_command(command: str, max_tools: int = 12) -> list[dict]:
     low_words = set(re.findall(r"[a-z0-9]+", low))
     domain_selected: set[str] = set()
     for keywords, group_tools in DOMAIN_GROUPS:
-        if any(kw in low for kw in keywords):
+        if any(_keyword_matches(kw, low) for kw in keywords):
             domain_selected.update(group_tools)
     if "text" in low_words and not ({"file", "files", "clipboard", "ocr", "desktop", "notepad", "type"} & low_words):
         domain_selected.update({"mobile_open_sms", "mobile_dial"})
     for manifest in skills_pkg.get_manifests().values():
         triggers = manifest.get("triggers") or ()
-        if any(trig in low for trig in triggers):
+        if any(_keyword_matches(trig, low) for trig in triggers):
             domain_selected.update(manifest.get("tools") or ())
     # If an active DSA session is in progress, keep DSA tools reachable
     try:

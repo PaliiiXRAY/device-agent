@@ -1,0 +1,10 @@
+title = "Aarvi secret scan configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic dummy secret literals used only in egress redaction unit tests"
+paths = [
+  '''^tests/test_security\.py$''',
+]
