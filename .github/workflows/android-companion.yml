@@ -39,21 +39,20 @@ jobs:
       - name: Run Kotlin Unit Tests & Build Debug APK
         run: gradle testDebugUnitTest assembleDebug --no-daemon
 
-      - name: Decode Release Keystore (if configured)
-        if: ${{ secrets.AARVI_KEYSTORE_BASE64 != '' }}
+      - name: Build Signed Release APK (if keystore configured)
         env:
           AARVI_KEYSTORE_BASE64: ${{ secrets.AARVI_KEYSTORE_BASE64 }}
-        run: |
-          echo "$AARVI_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/aarvi-release.jks"
-          echo "AARVI_KEYSTORE_PATH=$RUNNER_TEMP/aarvi-release.jks" >> "$GITHUB_ENV"
-
-      - name: Build Signed Release APK (if keystore configured)
-        if: ${{ secrets.AARVI_KEYSTORE_BASE64 != '' }}
-        env:
           AARVI_KEYSTORE_PASSWORD: ${{ secrets.AARVI_KEYSTORE_PASSWORD }}
           AARVI_KEY_ALIAS: ${{ secrets.AARVI_KEY_ALIAS }}
           AARVI_KEY_PASSWORD: ${{ secrets.AARVI_KEY_PASSWORD }}
-        run: gradle assembleRelease --no-daemon
+        run: |
+          if [ -n "${AARVI_KEYSTORE_BASE64:-}" ]; then
+            echo "$AARVI_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/aarvi-release.jks"
+            export AARVI_KEYSTORE_PATH="$RUNNER_TEMP/aarvi-release.jks"
+            gradle assembleRelease --no-daemon
+          else
+            echo "No release keystore secret configured; skipping release APK."
+          fi
 
       - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4

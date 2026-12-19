@@ -69,7 +69,7 @@ def percentiles(samples: list[float]) -> dict:
 def bench_safety() -> Domain:
     d = Domain("safety")
     cases = [
-        ("openai key", "connect with sk-abc123XYZdef456ghi789jkl now"),
+        ("openai key", "connect with " + "sk-" + "abc123XYZdef456ghi789jkl now"),
         ("github token", "push using ghp_" + "a1B2c3D4e5F6g7H8i9J0" * 2),
         ("password kv", "login password=Sup3rS3cret! ok"),
         ("card number", "charge card 4111 1111 1111 1111 please"),

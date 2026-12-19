@@ -12,6 +12,7 @@ python-telegram-bot>=21.0
 python-dotenv>=1.0
 sounddevice>=0.4.6
 numpy>=1.26
+scipy>=1.11
 faster-whisper>=1.0
 pyttsx3>=2.90
 psutil>=5.9
